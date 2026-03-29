@@ -1,0 +1,120 @@
+/*
+  Lockstep tick socket for the autotest framework.
+
+  When SIM_LOCKSTEP=1 is set in the environment, the SITL physics loop
+  blocks each frame until the test driver sends a tick packet specifying
+  how many microseconds of sim time to advance. After running the frame
+  it sends an ack with the new sim_time. This makes the simulated world
+  fully driven by the test driver — wall-clock cannot influence outcomes.
+
+  Protocol (8 bytes each, little-endian, native uint32/uint64):
+    Python -> SITL  : [uint32 magic = 0x57AFE51C][uint32 advance_us]
+    SITL   -> Python: [uint32 magic = 0x57AFEAC1][uint32 reserved]
+                       followed by [uint64 sim_time_us]
+
+  Boot handshake (frame-0 determinism):
+    When SIM_LOCKSTEP is set and SIM_LOCKSTEP_REBOOTED is NOT (i.e. this
+    is the first boot, not a post-execv reboot), SITL comes up ALREADY
+    ENGAGED and blocks on the very first physics frame. This closes the
+    pre-engage free-run boot window that used to advance a wall-clock-
+    dependent number of frames (and rand() calls) before Python took
+    over — the root cause of run-to-run boot-state divergence. Python
+    must therefore drive SITL through boot with ticks. To learn that
+    SITL is bound and sitting on frame 0 (so it can start ticking
+    without racing the socket bind), Python sends HELLO packets and
+    waits for a HELLO_ACK — a no-frame-advance readiness reply:
+    Python -> SITL  : [uint32 magic = 0x57AFE10F][uint32 reserved]
+    SITL   -> Python: [uint32 magic = 0x57AFE1AC][uint32 reserved]
+                       followed by [uint64 sim_time_us]
+
+  Port: 5790 + instance*10 (SITL bind), Python sends from any local port.
+ */
+#pragma once
+
+#include <AP_HAL/AP_HAL.h>
+
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL && !defined(HAL_BUILD_AP_PERIPH)
+
+#include <AP_HAL/utility/Socket_native.h>
+#include <stdint.h>
+
+namespace HALSITL {
+
+class Lockstep {
+public:
+    static constexpr uint32_t TICK_MAGIC   = 0x57AFE51CUL; // "SAFESIC"
+    static constexpr uint32_t ACK_MAGIC    = 0x57AFEAC1UL; // "SAFEACK1"
+    static constexpr uint32_t ENGAGE_MAGIC = 0x57AFE2A6UL; // "SAFE-ENGAGE"
+    static constexpr uint32_t DISENGAGE_MAGIC = 0x57AFED15UL;
+    static constexpr uint32_t HELLO_MAGIC     = 0x57AFE10FUL; // "SAFE-HELLO"
+    static constexpr uint32_t HELLO_ACK_MAGIC = 0x57AFE1ACUL; // "SAFE-HELLO-ACK"
+    static constexpr uint16_t BASE_PORT    = 5790;
+
+    Lockstep();
+
+    // Read SIM_LOCKSTEP env, bind socket. Safe to call before MAVLink starts.
+    // Returns true if lock-step was enabled.
+    bool init(uint8_t instance);
+
+    // True when SIM_LOCKSTEP env var was set; the socket is bound.
+    bool enabled(void) const { return _enabled; }
+
+    // True once lock-step is driving frame advancement. On a first boot
+    // (SIM_LOCKSTEP set, SIM_LOCKSTEP_REBOOTED unset) this is true from
+    // init() so SITL blocks on frame 0 — no free-run boot window. On a
+    // post-reboot execv it starts false: the reboot handshake in the
+    // Python framework is wall-clock-based (it reads STAT_RESET/
+    // STAT_BOOTCNT with timeout_in_wallclock), which needs a free-
+    // running SITL, so a rebooted process free-runs until Python sends
+    // an ENGAGE mid-run (the proven pre-existing path).
+    bool engaged(void) const { return _engaged; }
+
+    // Returns true exactly once after each ENGAGE transition, so the
+    // caller can re-seed the sim RNG at the deterministic engage point.
+    // The pre-engage free-run boot window consumes a wall-clock-
+    // dependent number of rand() calls; without this re-seed the RNG
+    // state at engage varies run-to-run and defeats SIM_RNG_SEED.
+    bool consume_just_engaged(void) {
+        const bool v = _just_engaged;
+        _just_engaged = false;
+        return v;
+    }
+
+    // Per-frame entry. If engaged, blocks until Python sends a TICK and
+    // returns the advance_us requested. If not engaged, drains any
+    // pending packets non-blockingly (catches an ENGAGE if Python just
+    // sent one) and returns immediately so SITL keeps running. Returns
+    // 0 when SITL should bail this frame (shutdown / corrupt packet).
+    uint32_t per_frame_pump(void);
+
+    // Send the ack packet. Must be called after stop_clock(). No-op
+    // unless the most recent per_frame_pump() returned because of a
+    // TICK — a physics frame driven by ENGAGE/DISENGAGE processing
+    // must NOT be acked, otherwise Python and SITL go 1-ahead on the
+    // tick/ack ratio and Python's socket buffer grows monotonically
+    // with stale acks.
+    void send_ack(uint64_t sim_time_us);
+
+private:
+    bool _enabled = false;
+    bool _engaged = false;
+    bool _just_engaged = false;
+    bool _ticked_this_frame = false;
+    SocketAPM_native _sock { true /*datagram*/ };
+    uint8_t _instance = 0;
+    bool _have_peer = false;
+
+    // Process a single received packet, updating state. Returns the
+    // advance_us if it was a TICK, 0 otherwise.
+    uint32_t handle_packet(uint32_t magic, uint32_t advance_us);
+
+    // Reply to a HELLO probe: a readiness ACK that advances NO frame,
+    // so Python can confirm SITL is bound and sitting on a frame
+    // boundary before it commits to strict 1:1 ticking. Sent to the
+    // most recent recv address.
+    void send_hello_ack(void);
+};
+
+} // namespace HALSITL
+
+#endif // SITL && !PERIPH

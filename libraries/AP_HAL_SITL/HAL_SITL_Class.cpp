@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -342,6 +343,14 @@ void HAL_SITL::actually_reboot()
         ((HALSITL::UARTDriver *)hal_sitl.serial(i))->drain_before_exec(500, deadline_ms);
     }
     SocketAPM_native::cleanup_unix_paths();
+    // Mark the re-exec'd process as a reboot so its lock-step layer
+    // comes up FREE-RUNNING rather than engaged-from-frame-0. The
+    // Python reboot handshake (STAT_RESET / STAT_BOOTCNT reads with
+    // timeout_in_wallclock) requires a wall-paced SITL to answer; a
+    // frame-0-blocked reboot would deadlock it. Frame-0 determinism is
+    // applied to the first boot only, which is where the pre-engage
+    // free-run window caused run-to-run divergence.
+    setenv("SIM_LOCKSTEP_REBOOTED", "1", 1);
     execv(new_argv[0], new_argv);
     AP_HAL::panic("PANIC: REBOOT FAILED: %s", strerror(errno));
 #endif

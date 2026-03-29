@@ -12,6 +12,7 @@
 #else
 
 #include <netinet/in.h>
+#include "Lockstep.h"
 
 class HAL_SITL;
 
@@ -171,6 +172,11 @@ private:
 
     uint16_t mc_servo[SITL_NUM_CHANNELS];
     void check_servo_input(void);
+
+    // Lock-step tick socket. Inert unless SIM_LOCKSTEP=1 in env, in
+    // which case _fdm_input_local() blocks each frame until the test
+    // driver issues a tick.
+    Lockstep _lockstep;
 };
 
 #endif // defined(HAL_BUILD_AP_PERIPH)

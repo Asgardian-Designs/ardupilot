@@ -46,6 +46,11 @@ void SITL_State::_sitl_setup()
 
     fprintf(stdout, "Starting SITL input\n");
 
+    // Bind the lock-step tick socket BEFORE the rest of the model is
+    // wired up so the autotest driver can start ticking immediately.
+    // No-op if SIM_LOCKSTEP env var is unset.
+    _lockstep.init(_instance);
+
     _sitl = AP::sitl();
 
     if (_sitl != nullptr) {
@@ -244,6 +249,36 @@ void SITL_State::_fdm_input_local(void)
     if (_sitl == nullptr) {
         return;
     }
+
+    // Lock-step pump. Two modes:
+    //   1) NOT engaged (SITL setup() not yet finished, or Python hasn't
+    //      sent ENGAGE): non-blocking drain of any incoming packets,
+    //      returns immediately so SITL runs free.
+    //   2) Engaged: blocks until Python sends a TICK, returns the
+    //      advance_us request and lets the frame run. SITL's native
+    //      fixed-dt physics step is preserved — to advance more sim
+    //      time, Python sends more ticks.
+    // Returns 0 in either case to mean "just continue this frame";
+    // we don't bail because pre-engage SITL must keep running so it
+    // can finish setup() and start emitting heartbeats.
+    if (_lockstep.enabled()) {
+        (void)_lockstep.per_frame_pump();
+        // Re-seed the sim RNG at the deterministic engage point so
+        // SIM_RNG_SEED actually yields identical noise run-to-run. The
+        // pre-engage free-run boot window consumes a wall-clock-
+        // dependent number of rand()/random() calls; re-seeding here
+        // pins the RNG state to a known value the moment lockstep takes
+        // over frame advancement. No-op if SIM_RNG_SEED is unset.
+        if (_lockstep.consume_just_engaged()) {
+            const char *seed_str = getenv("SIM_RNG_SEED");
+            if (seed_str != nullptr) {
+                const unsigned int seed = (unsigned int)strtoul(seed_str, nullptr, 10);
+                srand(seed);
+                srandom(seed);
+            }
+        }
+    }
+
     struct sitl_input input;
 
     // construct servos structure for FDM
@@ -287,6 +322,13 @@ void SITL_State::_fdm_input_local(void)
     set_height_agl();
 
     _update_count++;
+
+    // Lock-step ack: tell the autotest driver this frame is complete.
+    // Python now knows sim_time has advanced and may read any messages
+    // SITL emitted during this frame.
+    if (_lockstep.enabled()) {
+        _lockstep.send_ack(_sitl->state.timestamp_us);
+    }
 }
 
 /*
