@@ -54,6 +54,30 @@ Aircraft::Aircraft(const char *frame_str)
     // make the SIM_* variables available to simulator backends
     sitl = AP::sitl();
 
+    // SIM_DETERMINISTIC=1: disable all wall-clock coupling for
+    // reproducible results under any CPU load
+    if (getenv("SIM_DETERMINISTIC") != nullptr) {
+        use_time_sync = false;
+    }
+    // SIM_LOCKSTEP overrides SIM_DETERMINISTIC's pacing disable: when the
+    // tick socket is not engaged (boot, reboot windows) SITL free-runs,
+    // and it must stay wall-paced at --speedup then. An unpaced free-run
+    // floods the GCS link orders of magnitude faster than the test
+    // framework can parse, breaking reboot bookkeeping (STAT_RESET
+    // fetches) with buried replies and stalled TCP backlogs.
+    if (getenv("SIM_LOCKSTEP") != nullptr) {
+        use_time_sync = true;
+    }
+
+    // SIM_RNG_SEED: seed stdlib RNG for reproducible sensor noise,
+    // GPS jitter, wind turbulence (rand_normal, random, rand)
+    const char *seed_str = getenv("SIM_RNG_SEED");
+    if (seed_str != nullptr) {
+        unsigned int seed = strtoul(seed_str, nullptr, 10);
+        srand(seed);
+        srandom(seed);
+    }
+
     set_speedup(1.0f);
 
     last_wall_time_us = get_wall_time_us();
