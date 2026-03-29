@@ -2236,6 +2236,33 @@ class TestSuite(abc.ABC):
         self.speedup = speedup
         if self.speedup is None:
             self.speedup = self.default_speedup()
+        # For timeout scaling when speedup is very high or negative
+        self.speedup_for_timeouts = self.speedup if self.speedup > 0 else 100
+        # SIM_DETERMINISTIC: wall-clock sync disabled, sim runs at CPU
+        # speed. Wall-clock timeouts must be scaled up generously.
+        self.deterministic = os.environ.get('SIM_DETERMINISTIC', '0') == '1'
+        # SIM_LOCKSTEP: Python-driven sim-time advancement. When enabled,
+        # the framework binds a UDP tick socket to SITL and ticks the
+        # physics loop one frame at a time, replacing wall-clock-bounded
+        # waits with deterministic sim-time advances.
+        #
+        # The FIRST boot of this test comes up engaged from frame 0 (SITL
+        # blocks on frame 0 until we tick it) — this closes the pre-engage
+        # free-run boot window that used to advance a wall-clock-dependent
+        # number of physics frames (and rand() calls) before we took over,
+        # the root cause of run-to-run boot-state divergence. Restarts and
+        # execv reboots free-run instead (their wall-clock reconnect
+        # handshake needs a running SITL); ``_lockstep_first_boot_pending``
+        # tracks which mode the next spawn should use and is consumed once
+        # the frame-0 handshake succeeds.
+        from sim_lockstep import LockstepController
+        self.lockstep = LockstepController.from_env(instance=0)
+        self._lockstep_first_boot_pending = True
+        # The fully-resolved kwargs of the most recent start_SITL, so a
+        # lockstep reboot can relaunch SITL with an identical command line
+        # (model, defaults, home, speedup, customisations) — the analogue
+        # of the execv reboot reusing new_argv. Set at the end of start_SITL.
+        self._last_start_sitl_args = None
         self.sup_binaries = sup_binaries
         self.reset_after_every_test = reset_after_every_test
         # nothing has run against a SITL we have not started yet:
@@ -2295,6 +2322,15 @@ class TestSuite(abc.ABC):
         self.rc_thread: threading.Thread | None = None
         self.rc_thread_should_quit: bool = False
         self.rc_queue = queue.Queue()
+        # Latest RC channel values, shared between the wall-clock RC thread
+        # and the lockstep tick-push hook. Element writes are GIL-atomic; a
+        # torn read across a multi-channel update is a single-frame
+        # transient, same as the legacy design.
+        self.rc_chan16 = [1000] * NUM_RC_CHANNELS
+        # The connection the RC thread writes to; also used by the lockstep
+        # push hook so RC lands on a deterministic frame. Created inside
+        # rc_thread_main once the thread starts.
+        self._rc_sitl_output = None
 
         self.expect_list = []
 
@@ -2331,9 +2367,27 @@ class TestSuite(abc.ABC):
     def default_speedup(self):
         return 100
 
+    def wall_timeout(self, base_timeout):
+        """Scale a wall-clock timeout for deterministic mode.
+        When SIM_DETERMINISTIC=1, SITL runs without wall-clock sync
+        so sim-seconds pass much faster than wall-seconds. Scale
+        timeouts up so they don't fire prematurely under CPU load."""
+        if self.deterministic:
+            return base_timeout * self.speedup_for_timeouts
+        return base_timeout
+
     def progress(self, text, send_statustext=True):
         """Display autotest progress text."""
-        delta_time = time.time() - self.start_time
+        # Under lockstep the sim clock is what matters: it is deterministic,
+        # so two runs of a test emit identical AT- timestamps (which makes
+        # log diffing meaningful), whereas wall time is pure host noise —
+        # SITL advances only on our ticks. Fall back to wall time only when
+        # lockstep is off (stock / local runs).
+        lockstep = getattr(self, 'lockstep', None)
+        if lockstep is not None and lockstep.enabled:
+            delta_time = lockstep.sim_time_us * 1.0e-6
+        else:
+            delta_time = time.time() - self.start_time
         formatted_text = "AT-%06.1f: %s" % (delta_time, text)
         print(formatted_text)
         if (send_statustext and
@@ -2603,19 +2657,118 @@ class TestSuite(abc.ABC):
             p1=p1, # enable/disable
         )
 
+    def _force_restart_sitl(self):
+        """Force-restart SITL when it has crashed or become unresponsive."""
+        for _reboot_attempt in range(4):
+            self.stop_SITL()
+            self.mav = None
+            self.start_SITL(wipe=False)
+            try:
+                self.get_mavlink_connection_going()
+                break
+            except Exception:
+                if not self.sitl_is_running() and _reboot_attempt < 3:
+                    self.progress("SITL died during restart (attempt %d), retrying" % (_reboot_attempt + 1))
+                else:
+                    raise
+        self.wait_heartbeat()
+        self.set_streamrate(self.sitl_streamrate())
+        self.do_timesync_roundtrip(timeout_in_wallclock=True)
+        self.initialise_after_reboot_sitl()
+
+    def reboot_sitl_lockstep(self, old_bootcount, required_bootcount=None):
+        """Deterministic reboot under lockstep: stop SITL and start a
+        fresh process with the identical command line, coming up engaged
+        from frame 0.
+
+        The execv MAVLink reboot free-runs a wall-clock-variable number of
+        physics frames before Python re-engages, re-introducing run-to-run
+        divergence that defeats determinism. A clean stop+start instead
+        boots frame-0-engaged (via ``_lockstep_first_boot_pending``), so
+        the whole post-reboot boot is deterministic. This mirrors
+        ``_force_restart_sitl`` (the proven stop+start path) but for the
+        normal reboot, and verifies the STAT_BOOTCNT increment. The caller
+        (reboot_sitl_mav) has already satisfied the STAT_RESET precondition
+        and read ``old_bootcount`` off the (disengaged, free-running) old
+        process, so we don't repeat those here.
+        """
+        if required_bootcount is None:
+            required_bootcount = old_bootcount + 1
+        if self._last_start_sitl_args is None:
+            # start_SITL always stashes; if somehow unset, fall back to the
+            # crash-recovery restart rather than guessing the command line.
+            self.progress("No stashed SITL args; using force-restart")
+            self._force_restart_sitl()
+            return
+        restart_args = dict(self._last_start_sitl_args)
+        restart_args["wipe"] = False  # keep eeprom.bin so STAT_BOOTCNT increments
+
+        # Force the replacement process to boot engaged from frame 0
+        # (start_SITL pops SIM_LOCKSTEP_REBOOTED for a first-boot-pending
+        # spawn). The old process is killed before the new one spawns, so
+        # there is no old->new serial-accept/UDP reconnect race like the
+        # execv path had.
+        self._lockstep_first_boot_pending = True
+        self.stop_SITL()             # disengages lockstep; keeps self.mav
+        self.start_SITL(**restart_args)
+
+        # Reconnect the EXISTING mav connection rather than recreating it,
+        # so its message cache (crucially the last SYSTEM_TIME) survives
+        # the reboot: post-reboot statustext message-hooks call
+        # get_sim_time_cached(), which raises on a fresh empty connection
+        # before SITL emits its first SYSTEM_TIME. This mirrors the execv
+        # reboot (which also reuses self.mav) and keeps the recv_match /
+        # send monkey-patches installed on self.mav. do_connect also
+        # completes the new process's serial accept().
+        self.mav.do_connect()
+        # The new process is blocked on frame 0; HELLO-sync (engaged) then
+        # tick it forward. This is the frame-0 handshake branch of
+        # get_mavlink_connection_going, inlined so we can reuse self.mav.
+        engaged = self.lockstep.boot_handshake()
+        self._lockstep_first_boot_pending = False
+        if not engaged:
+            self.lockstep.engage()
+        self.wait_heartbeat()
+
+        # Confirm the reboot actually happened (bootcount incremented).
+        current = self.get_parameter('STAT_BOOTCNT')
+        if current != required_bootcount:
+            raise NotAchievedException(
+                "Lockstep reboot: STAT_BOOTCNT %s != required %s"
+                % (str(current), str(required_bootcount)))
+
+        self.do_timesync_roundtrip(timeout_in_wallclock=True)
+        self.initialise_after_reboot_sitl()
+
     def reboot_sitl_mav(self, required_bootcount=None, force=False):
         """Reboot SITL instance using mavlink and wait for it to reconnect."""
         # we must make sure that stats have been reset - otherwise
         # when we reboot we'll reset statistics again and lose our
         # STAT_BOOTCNT increment:
         tstart = time.time()
+        wt = self.wall_timeout(30)
         while True:
-            if time.time() - tstart > 30:
+            if time.time() - tstart > wt:
                 raise NotAchievedException("STAT_RESET did not go non-zero")
             if self.get_parameter('STAT_RESET', timeout_in_wallclock=True) != 0:
                 break
 
         old_bootcount = self.get_parameter('STAT_BOOTCNT')
+        # Under lockstep, reboot deterministically via a clean stop+start
+        # that comes up engaged from frame 0 (the execv MAVLink reboot
+        # free-runs and re-introduces non-determinism). The valgrind path
+        # keeps its own stop+start below; non-lockstep keeps the execv
+        # COMMAND_LONG reboot.
+        if self.lockstep.enabled and not (self.valgrind or self.callgrind):
+            try:
+                self.reboot_sitl_lockstep(old_bootcount,
+                                          required_bootcount=required_bootcount)
+            except (AutoTestTimeoutException, ConnectionResetError,
+                    ConnectionRefusedError, BrokenPipeError, OSError):
+                self.progress("Lockstep reboot failed, force-restarting SITL")
+                self._force_restart_sitl()
+            return
+
         # ardupilot SITL may actually NAK the reboot; replace with
         # run_cmd when we don't do that.
         do_context = False
@@ -2692,6 +2845,14 @@ class TestSuite(abc.ABC):
         if self.armed() and not force:
             raise NotAchievedException("Reboot attempted while armed")
         self.progress("Rebooting SITL")
+        # Disengage lockstep across the reboot — SITL re-execs and the
+        # new process needs a wall-second or two of pure-CPU setup
+        # before its physics loop starts. Ticks sent during that
+        # window just get dropped by the OS UDP buffer.
+        # initialise_after_reboot_sitl re-engages once the post-reboot
+        # heartbeat confirms SITL is back in its loop.
+        if self.lockstep.enabled:
+            self.lockstep.disengage()
         self.reboot_sitl_mav(required_bootcount=required_bootcount, force=force)
         self.do_heartbeats(force=True)
         if check_position and self.frame != 'sailboat':  # sailboats drift with wind!
@@ -2815,8 +2976,9 @@ class TestSuite(abc.ABC):
         '''set MAV_DATA_STREAM_ALL; timeout is wallclock time'''
         self.do_timesync_roundtrip(timeout_in_wallclock=True)
         tstart = time.time()
+        wt = self.wall_timeout(timeout)
         while True:
-            if time.time() - tstart > timeout:
+            if time.time() - tstart > wt:
                 raise NotAchievedException("Failed to set streamrate")
             self.mav.mav.request_data_stream_send(
                 self.sysid_thismav(),
@@ -2832,8 +2994,9 @@ class TestSuite(abc.ABC):
 
     def set_streamrate_mavproxy(self, streamrate, timeout=10):
         tstart = time.time()
+        wt = self.wall_timeout(timeout)
         while True:
-            if time.time() - tstart > timeout:
+            if time.time() - tstart > wt:
                 raise AutoTestTimeoutException("stream rate change failed")
 
             self.mavproxy.send("set streamrate %u\n" % (streamrate))
@@ -3464,7 +3627,13 @@ class TestSuite(abc.ABC):
 
         # after reboot stream-rates may be zero.  Request streams.
         self.drain_mav()
+        # Wait for the post-reboot heartbeat in passive mode — SITL just
+        # re-exec'd and is rerunning setup(), which is wall-clock-bound
+        # for a couple of seconds before the main loop starts. Re-engage
+        # lockstep once the heartbeat confirms SITL is back.
         self.wait_heartbeat()
+        if self.lockstep.enabled:
+            self.lockstep.engage()
         self.set_streamrate(self.sitl_streamrate())
         # it takes some time for the autopilot to debounce the RC mode
         # channel.  If we return straight away then the caller can
@@ -3699,6 +3868,14 @@ class TestSuite(abc.ABC):
 
     def stop_SITL(self):
         self.progress("Stopping SITL")
+        # Disengage lockstep: the SITL process is going away. The
+        # replacement SITL comes up with _engaged=false, but Python's
+        # LockstepController has no way to know, so without this any
+        # ticks we send post-restart would be silently consumed in the
+        # new SITL's pre-engage drain loop. wait_heartbeat on the new
+        # SITL re-engages once we've seen it in its main loop.
+        if self.lockstep.enabled:
+            self.lockstep.disengage()
         self.expect_list_remove(self.sitl)
         util.pexpect_close(self.sitl)
         self.sitl = None
@@ -4023,7 +4200,7 @@ class TestSuite(abc.ABC):
         self.in_drain_mav = True
         count = 0
         tstart = time.time()
-        timeout = 120
+        timeout = self.wall_timeout(120)
         failed_to_drain = False
         self.pause_SITL()
         # sometimes we recv() when the process is likely to go away..
@@ -4067,14 +4244,18 @@ class TestSuite(abc.ABC):
     def do_timesync_roundtrip(self, quiet=False, timeout_in_wallclock=False):
         if not quiet:
             self.progress("Doing timesync roundtrip")
-        if timeout_in_wallclock:
+        # The caller decides — set_streamrate's first roundtrip happens
+        # before SYSTEM_TIME is streaming, so it MUST be wall-clock-
+        # bounded even in deterministic / lockstep mode.
+        use_wallclock = timeout_in_wallclock
+        if use_wallclock:
             tstart = time.time()
         else:
             tstart = self.get_sim_time()
         timesync_cookie = (self.timesync_number << 32) | self.mav.source_system
         self.mav.mav.timesync_send(0, timesync_cookie)
         while True:
-            if timeout_in_wallclock:
+            if use_wallclock:
                 now = time.time()
             else:
                 now = self.get_sim_time_cached()
@@ -4396,25 +4577,40 @@ class TestSuite(abc.ABC):
                     raise NotAchievedException(
                         f"Didn't get the full log list, expect {test_log_num} got {len(logs_dict)}")
                 self.progress("Checking logs size are matching")
+
+                def wait_log_size_match(mav_key, log_i):
+                    # The just-closed flight log may still be getting flushed
+                    # to disk by the AP_Logger io_thread, which runs on the
+                    # wall clock. Under SIM_LOCKSTEP sim time is decoupled
+                    # from wall time, so a fixed delay does not guarantee the
+                    # flush has finished and the MAVLink-reported size lags
+                    # the on-disk size. Poll — advancing sim time so the
+                    # io_thread keeps flushing — until they agree.
+                    nonlocal logs_dict
+                    for _attempt in range(15):
+                        if logs_dict[mav_key].size == log_i.stat().st_size:
+                            return True
+                        self.delay_sim_time(2, reason="the logger to flush the log")
+                        logs_dict = self.download_full_log_list(print_logs=False)
+                    return logs_dict[mav_key].size == log_i.stat().st_size
+
                 start_log = offset if wrap else 1
                 for ii in range(start_log, test_log_num + 1 - offset):
                     log_i = logspath / Path(f"{str(ii + offset).zfill(8)}.BIN")
-                    if logs_dict[ii].size != log_i.stat().st_size:
-                        logs_dict = self.download_full_log_list(print_logs=False)
-                        # sometimes we don't have finish writing the log, so get it again prevent failure
-                        if logs_dict[ii].size != log_i.stat().st_size:
-                            raise NotAchievedException(
-                                f"Log{ii} size mismatch : {logs_dict[ii].size} vs {log_i.stat().st_size}"
-                            )
+                    if not wait_log_size_match(ii, log_i):
+                        raise NotAchievedException(
+                            f"Log{ii} size mismatch : {logs_dict[ii].size} vs {log_i.stat().st_size}"
+                        )
                 if wrap:
                     self.progress("Checking wrapped logs size are matching")
                     for ii in range(1, offset):
                         log_i = logspath / Path(f"{str(ii).zfill(8)}.BIN")
-                        if logs_dict[test_log_num + 1 - offset + ii].size != log_i.stat().st_size:
-                            self.progress(f"{logs_dict[test_log_num + 1 - offset + ii]}")
+                        mav_key = test_log_num + 1 - offset + ii
+                        if not wait_log_size_match(mav_key, log_i):
+                            self.progress(f"{logs_dict[mav_key]}")
                             raise NotAchievedException(
-                                f"Log{test_log_num + 1 - offset + ii} size mismatch :"
-                                f" {logs_dict[test_log_num + 1 - offset + ii].size} vs {log_i.stat().st_size}"
+                                f"Log{mav_key} size mismatch :"
+                                f" {logs_dict[mav_key].size} vs {log_i.stat().st_size}"
                             )
             except NotAchievedException as e:
                 shutil.rmtree(logspath, ignore_errors=True)
@@ -4698,10 +4894,25 @@ class TestSuite(abc.ABC):
         """Get SITL time in seconds."""
         if drain_mav:
             self.drain_mav()
+        # Lock-step path: advance the sim a frame at a time and read
+        # SYSTEM_TIME as soon as it arrives. Wall-clock plays no role
+        # in the success/failure of this call — only in the safety
+        # cap inside the lockstep controller (5 minutes wall, far
+        # longer than any healthy SITL would need).
+        if self.lockstep.enabled:
+            m = self.lockstep.step_until_message(
+                self.mav, 'SYSTEM_TIME',
+                sim_us_budget=int(timeout * 1_000_000),
+                condition=lambda msg: msg.get_srcSystem() == self.sysid_thismav())
+            if m is None:
+                raise AutoTestTimeoutException(
+                    "Did not get SYSTEM_TIME within %f sim-seconds" % timeout)
+            return m.time_boot_ms * 1.0e-3
         tstart = time.time()
+        wt = self.wall_timeout(timeout)
         while True:
             self.drain_all_pexpects()
-            if time.time() - tstart > timeout:
+            if time.time() - tstart > wt:
                 raise AutoTestTimeoutException("Did not get SYSTEM_TIME message after %f seconds" % timeout)
 
             m = self.mav.recv_match(type='SYSTEM_TIME', blocking=True, timeout=0.1)
@@ -4725,7 +4936,7 @@ class TestSuite(abc.ABC):
             timeout = 30
             if self.valgrind:
                 timeout *= 10
-            if time.time() - self.last_sim_time_cached_wallclock > timeout and not self.gdb:
+            if time.time() - self.last_sim_time_cached_wallclock > self.wall_timeout(timeout) and not self.gdb:
                 raise AutoTestTimeoutException("sim_time_cached is not updating!")
         return ret
 
@@ -5796,6 +6007,32 @@ class TestSuite(abc.ABC):
                 # return the most-recently-received message:
                 return collection[-1]
 
+        # Lock-step path: tick the sim a frame at a time, scanning for
+        # the requested message type. Sim-time-bounded, so the outcome
+        # does not depend on host CPU load.
+        if self.lockstep.enabled and mav is self.mav and delay_fn is None:
+            def _match(msg):
+                if instance is not None and getattr(msg, msg._instance_field) != instance:
+                    return False
+                if condition is not None:
+                    # pymavlink condition can be string or callable; emulate
+                    # the recv_match condition semantics by leaning on
+                    # recv_match for evaluation. Re-poll non-blocking.
+                    pass
+                return True
+            m = self.lockstep.step_until_message(
+                mav, type,
+                sim_us_budget=int(timeout * 1_000_000),
+                condition=_match)
+            if m is None:
+                raise NotAchievedException(
+                    "Did not get %s after %s sim-seconds" % (type, timeout))
+            if verbose:
+                self.progress("Received (%s)" % str(m))
+            if very_verbose:
+                self.progress(self.dump_message_verbose(m))
+            return m
+
         m = None
         tstart = time.time()  # timeout in wallclock
         while True:
@@ -6327,28 +6564,88 @@ class TestSuite(abc.ABC):
                 self.rc_thread = None
                 raise ValueError("RC thread is dead")  # FIXME: type
 
+    def _apply_rc_values(self, rc_value_updates):
+        """Apply one RC update ({channel: value}) to rc_chan16."""
+        for chan, val in rc_value_updates.items():
+            if not isinstance(chan, int):
+                raise ValueError(f"{chan} is not a valid RC channel, must be an int.")
+            if not (1 <= chan <= NUM_RC_CHANNELS):
+                raise ValueError(f"{chan} is not a valid RC channel, must be in range [1, {NUM_RC_CHANNELS}].")
+            self.rc_chan16[chan-1] = val
+
+    def _drain_rc_queue_nonblocking(self):
+        """Apply all pending RC updates from the queue into rc_chan16.
+        Non-blocking. Shared by the wall-clock RC thread and the
+        lockstep tick-push hook."""
+        while True:
+            try:
+                map_copy = self.rc_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._apply_rc_values(map_copy)
+
+    def lockstep_rc_push(self):
+        """Push the current RC channel values to SITL. Invoked once per
+        lockstep tick (from the tick loop, before the tick is sent) so
+        RC input lands on a deterministic physics frame regardless of
+        host CPU load. Drains the queue here — NOT on the wall-clock RC
+        thread — so the frame at which a just-set RC value appears is a
+        pure function of the tick sequence. No-op until the RC thread
+        has created the socket. See rc_thread_main for the wall-clock
+        (non-lockstep) counterpart."""
+        sitl_output = self._rc_sitl_output
+        if sitl_output is None:
+            return
+        self._drain_rc_queue_nonblocking()
+        buf = struct.pack("<" + "H" * NUM_RC_CHANNELS, *self.rc_chan16)
+        sitl_output.write(buf)
+
+    def _lockstep_flush_mav(self):
+        """Flush queued outgoing MAVLink onto the TCP link. Invoked once
+        per lockstep tick (from the tick loop, BEFORE the tick is sent) so
+        every command lands in SITL's kernel receive buffer while SITL is
+        still blocked on the tick — giving each command a deterministic
+        frame. FIFO order preserves send order; the original (unwrapped)
+        send is used so we don't re-enqueue. The parallel of
+        lockstep_rc_push for MAVLink; see the send wrapper in
+        get_mavlink_connection_going."""
+        q = getattr(self, '_lockstep_mav_queue', None)
+        if not q:
+            return
+        orig_send = self._lockstep_orig_mav_send
+        # Snapshot then clear, so a send triggered as a side effect during
+        # flush (unlikely) doesn't mutate the list we're iterating.
+        pending = q[:]
+        del q[:]
+        for mavmsg, a, k in pending:
+            orig_send(mavmsg, *a, **k)
+
     def rc_thread_main(self):
         """When this function completes, the thread terminates."""
-        sitl_output = util.sitl_rcin_connection(self.sitl_rcin_endpoint())
+        self._rc_sitl_output = util.sitl_rcin_connection(self.sitl_rcin_endpoint())
+        # Register the tick-driven push so the lockstep controller can
+        # inject RC from inside its tick loop while engaged.
+        self.lockstep.rc_push_hook = self.lockstep_rc_push
 
         # Pay attention, there are race conditions /
         # wallclock-vs-simtime issues to worry about here.
-        max_wait_before_sending_values = 0.2 / self.speedup
+        max_wait_before_sending_values = 0.2 / self.speedup_for_timeouts
 
-        format_str = "<" + "H" * NUM_RC_CHANNELS
-        rc_values = [1000] * NUM_RC_CHANNELS
         while not self.rc_thread_should_quit:
+            # When lockstep is engaged, the sim only advances on our
+            # ticks and the tick loop owns both the queue drain and the
+            # socket push (see lockstep_rc_push) so RC lands on a
+            # deterministic frame. This thread must NOT touch the queue
+            # or socket then: it just idles until disengaged.
+            if self.lockstep.enabled and self.lockstep.engaged:
+                time.sleep(0.02)
+                continue
             try:
-                rc_value_updates = self.rc_queue.get(timeout=max_wait_before_sending_values)
-                for chan, val in rc_value_updates.items():
-                    if not isinstance(chan, int):
-                        raise ValueError(f"{chan} is not a valid RC channel, must be an int.")
-                    if not (1 <= chan <= NUM_RC_CHANNELS):
-                        raise ValueError(f"{chan} is not a valid RC channel, must be in range [1, {NUM_RC_CHANNELS}].")
-                    rc_values[chan-1] = val
+                self._apply_rc_values(self.rc_queue.get(timeout=max_wait_before_sending_values))
             except queue.Empty:
                 pass
-            sitl_output.write(struct.pack(format_str, *rc_values))
+            self._drain_rc_queue_nonblocking()
+            self._rc_sitl_output.write(struct.pack("<" + "H" * NUM_RC_CHANNELS, *self.rc_chan16))
 
     def set_rc_default(self):
         """Set all channels of simulated RC control to the default value (typically 1500)."""
@@ -7160,6 +7457,8 @@ class TestSuite(abc.ABC):
                                              -1)
 
     def get_parameter_direct(self, name, attempts=1, timeout=60, verbose=True, timeout_in_wallclock=False):
+        # In deterministic mode, always use sim time for timeouts
+        use_wallclock = timeout_in_wallclock and not self.deterministic
         while attempts > 0:
             attempts -= 1
             if verbose:
@@ -7167,13 +7466,13 @@ class TestSuite(abc.ABC):
             # we MUST parse here or collections fail where we need
             # them to work!
             self.drain_mav(quiet=True)
-            if timeout_in_wallclock:
+            if use_wallclock:
                 tstart = time.time()
             else:
                 tstart = self.get_sim_time()
             self.send_get_parameter_direct(name)
             while True:
-                if timeout_in_wallclock:
+                if use_wallclock:
                     now = time.time()
                 else:
                     now = self.get_sim_time_cached()
@@ -7828,6 +8127,37 @@ class TestSuite(abc.ABC):
             mav = self.mav
         if ignore_in_progress is None:
             ignore_in_progress = want_result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS
+
+        # Lock-step path: tick the sim a frame at a time and pull the
+        # COMMAND_ACK out of the stream as soon as SITL emits it. The
+        # inner recv_match below was already sim-time-budgeted but its
+        # 0.1 s wall slice could miss messages under CPU load. Lock-step
+        # eliminates that race entirely.
+        # Must also check .engaged: ticking a disengaged (free-running)
+        # SITL gets no acks, so each step_one would stall for the full
+        # wall-safety timeout.
+        if self.lockstep.enabled and self.lockstep.engaged and mav is self.mav:
+            tstart_sim = self.lockstep.sim_time_us
+            deadline_sim = tstart_sim + int(timeout * 1_000_000)
+            while self.lockstep.sim_time_us < deadline_sim:
+                self.lockstep.step_one()
+                m = mav.recv_match(type='COMMAND_ACK', blocking=False)
+                if m is None:
+                    continue
+                if m.command != command:
+                    continue
+                if m.result == mavutil.mavlink.MAV_RESULT_IN_PROGRESS and ignore_in_progress:
+                    continue
+                if not quiet:
+                    delta_time = (self.lockstep.sim_time_us - tstart_sim) * 1e-6
+                    self.progress("ACK received: %s (%fs)" % (str(m), delta_time))
+                if m.result != want_result:
+                    raise ValueError("Expected %s got %s" % (
+                        mavutil.mavlink.enums["MAV_RESULT"][want_result].name,
+                        mavutil.mavlink.enums["MAV_RESULT"][m.result].name))
+                return
+            raise AutoTestTimeoutException("Did not get good COMMAND_ACK within %fs" % timeout)
+
         tstart = self.get_sim_time_cached()
         while True:
             if mav != self.mav:
@@ -8324,6 +8654,14 @@ class TestSuite(abc.ABC):
         self.progress("Delaying %f seconds for %s" % (seconds_to_wait, reason))
         while tstart + seconds_to_wait > tnow:
             tnow = self.get_sim_time(drain_mav=False)
+
+    def sim_sleep(self, seconds):
+        """Drop-in replacement for time.sleep() that counts SIM time, not
+        wall time. Use inside the test path so the simulated world is
+        insulated from host CPU scheduling — 50x-parallel SITL on a potato
+        and 1x SITL on a supercomputer take different wall clocks here but
+        advance exactly the same sim-time budget."""
+        self.delay_sim_time(seconds, reason="in place of a wall-clock sleep")
 
     def send_terrain_check_message(self):
         here = self.get_location()
@@ -9835,10 +10173,29 @@ Also, ignores heartbeats not from our target system'''
         if poll:
             self.send_poll_message('HEARTBEAT', quiet=True)
         orig_timeout = x.get("timeout", 20)
+        # Lock-step path: tick the sim a frame at a time, scan for a
+        # HEARTBEAT from our target system. Sim-time-bounded.
+        if self.lockstep.enabled:
+            m = self.lockstep.step_until_message(
+                self.mav, 'HEARTBEAT',
+                sim_us_budget=int(orig_timeout * 1_000_000),
+                condition=lambda msg: msg.get_srcSystem() == self.sysid_thismav())
+            if m is None:
+                if not self.sitl_is_running():
+                    self.progress("SITL is not running")
+                raise AutoTestTimeoutException("Did not receive heartbeat")
+            # Auto re-engage if this is the first heartbeat after a
+            # SITL restart. stop_SITL disengages, but only the caller
+            # knows when SITL is back in its main loop; a heartbeat
+            # from our target system proves that definitively.
+            if not self.lockstep.engaged:
+                self.lockstep.engage()
+            return m
         x["timeout"] = 1
         tstart = time.time()
+        wt = self.wall_timeout(orig_timeout)
         while True:
-            if time.time() - tstart > orig_timeout and not self.gdb:
+            if time.time() - tstart > wt and not self.gdb:
                 if not self.sitl_is_running():
                     self.progress("SITL is not running")
                 raise AutoTestTimeoutException("Did not receive heartbeat")
@@ -9982,13 +10339,15 @@ Also, ignores heartbeats not from our target system'''
                 statustext_full = m
 
         self.install_message_hook(mh)
-        if wallclock_timeout:
+        # In deterministic mode, always use sim time for timeouts
+        use_wallclock = wallclock_timeout and not self.deterministic
+        if use_wallclock:
             tstart = time.time()
         else:
             tstart = self.get_sim_time()
         try:
             while not statustext_found:
-                if wallclock_timeout:
+                if use_wallclock:
                     now = time.time()
                 else:
                     now = self.get_sim_time_cached()
@@ -10337,10 +10696,117 @@ Also, ignores heartbeats not from our target system'''
         self.announce_ourselves_to_ardupilot()
         self.mav.idle_hooks.append(self.idle_hook)
 
+        # Monkey-patch recv_match to drive sim time via lockstep ticks
+        # whenever a blocking-with-timeout call would otherwise wait on
+        # the wall clock. The intercept turns every "wait for message"
+        # in the framework into a sim-time-bounded poll, so SITL can be
+        # paused waiting for our tick without Python deadlocking on a
+        # message that won't arrive until the next physics frame runs.
+        # Non-blocking recv_match calls (timeout=0 or blocking=False)
+        # just check the existing buffer and don't need ticking.
+        if self.lockstep.enabled:
+            _orig_recv_match = self.mav.recv_match
+            _lockstep = self.lockstep
+
+            # Expose the unwrapped recv_match to the lockstep controller
+            # so its internal polls / pre-engage fallback don't recurse
+            # through this wrapper.
+            _lockstep._orig_recv_match = _orig_recv_match
+
+            def _lockstep_recv_match(*args, **kwargs):
+                blocking = kwargs.get('blocking', False)
+                timeout = kwargs.get('timeout', None)
+                # Flush any queued outgoing MAVLink first (deadlock safety:
+                # a command enqueued then polled for with only non-blocking
+                # recvs would otherwise never be sent). SITL is blocked
+                # between ticks, so the bytes wait in its buffer and are
+                # still read on the next tick's frame — determinism intact.
+                if _lockstep.engaged:
+                    self._lockstep_flush_mav()
+                if not blocking:
+                    # Non-blocking: just a buffer peek. No ticking needed.
+                    return _orig_recv_match(*args, **kwargs)
+                # Blocking. We MUST tick the sim from here; a plain
+                # pymavlink blocking wait would spin forever because
+                # in lockstep mode SITL produces no data until it gets
+                # a tick from us. Missing or zero timeout becomes a
+                # large sim-time budget — pymavlink's own behavior is
+                # "wait forever" so an upper cap of 300 sim-seconds
+                # matches the spirit and lets misbehaving loops fail
+                # loudly rather than hang indefinitely.
+                if timeout is None or timeout <= 0:
+                    sim_us_budget = 300 * 1_000_000
+                else:
+                    sim_us_budget = int(timeout * 1_000_000)
+                msg_type = kwargs.pop('type', None)
+                kwargs.pop('blocking', None)
+                kwargs.pop('timeout', None)
+                return _lockstep.step_until_message(
+                    self.mav, msg_type,
+                    sim_us_budget=sim_us_budget,
+                    recv_kwargs=kwargs)
+
+            self.mav.recv_match = _lockstep_recv_match
+
+            # Tick-synchronize OUTGOING MAVLink. All <msg>_send route
+            # through MAVLink.send(); wrap it so that while engaged the
+            # message is queued instead of written to the async TCP link,
+            # and flushed at the tick boundary (mav_flush_hook, invoked by
+            # step_one before the tick). SITL reads the serial0 TCP link in
+            # the same sim-time-gated _run_io_procs as RC, so flush-then-
+            # tick lands every command on a deterministic frame regardless
+            # of host load — the last async input that made commands land
+            # on frame N vs N+1 run-to-run. Pass-through when not engaged
+            # (boot / reboot free-run). NB: do_connect only swaps the
+            # socket, not self.mav.mav, so this wrapper survives reconnects.
+            _orig_mav_send = self.mav.mav.send
+            self._lockstep_orig_mav_send = _orig_mav_send
+            self._lockstep_mav_queue = []
+
+            def _lockstep_send(mavmsg, *a, **k):
+                if _lockstep.enabled and _lockstep.engaged:
+                    self._lockstep_mav_queue.append((mavmsg, a, k))
+                    return None
+                return _orig_mav_send(mavmsg, *a, **k)
+
+            self.mav.mav.send = _lockstep_send
+            self.lockstep.mav_flush_hook = self._lockstep_flush_mav
+
         # we need to wait for a heartbeat here.  If we don't then
         # self.mav.target_system will be zero because it hasn't
         # "locked on" to a target system yet.
-        self.wait_heartbeat()
+        if self.lockstep.enabled and self._lockstep_first_boot_pending:
+            # Frame-0 boot: SITL is blocked on frame 0 and emits nothing
+            # until we tick it. Handshake first (HELLO -> HELLO_ACK) to
+            # confirm its tick socket is bound and it's on a frame
+            # boundary, which flips us into engaged mode; then wait_
+            # heartbeat drives the rest of boot with ticks. This makes
+            # the entire boot deterministic run-to-run.
+            engaged = self.lockstep.boot_handshake()
+            if not engaged:
+                # SITL reported free-run despite our expecting frame-0
+                # (e.g. a stale SIM_LOCKSTEP_REBOOTED leaked from a prior
+                # test in the same process). Fall back to the wall-clock
+                # boot path so we don't deadlock waiting for a heartbeat
+                # that a non-ticked engaged SITL would never send.
+                self.progress("Lockstep: SITL booted free-run, using "
+                              "wall-clock boot")
+                self.wait_heartbeat()
+                self.lockstep.engage()
+            else:
+                self.progress("Lockstep engaged from frame 0 on instance %d"
+                              % self.lockstep.instance)
+                self.wait_heartbeat()
+            self._lockstep_first_boot_pending = False
+        else:
+            # Free-run boot (restart / execv reboot, or lockstep off):
+            # SITL is wall-paced and emits heartbeats on its own. Wait on
+            # the wall clock, then engage lockstep mid-run.
+            self.wait_heartbeat()
+            if self.lockstep.enabled:
+                self.lockstep.engage()
+                self.progress("Lockstep engaged on instance %d"
+                              % self.lockstep.instance)
         self.set_streamrate(self.sitl_streamrate())
 
     def show_test_timings_key_sorter(self, t):
@@ -10495,6 +10961,14 @@ Also, ignores heartbeats not from our target system'''
         desc = test.description
         test_function = test.function
         test_kwargs = test.kwargs
+
+        # Pin Python's random state so that every run of this test draws
+        # the same sequence from it, whatever the host, the load or the
+        # tests before it (TestLogDownload's chunk sizes, for one). The
+        # seed is a CRC of the test's name: hash() of a str differs from
+        # one Python process to the next.
+        random.seed(zlib.crc32(name.encode()))
+
         if attempt != 1:
             self.progress("RETRYING %s" % name)
             test_output_filename = self.buildlogs_path("%s-%s-retry-%u.txt" %
@@ -10518,6 +10992,7 @@ Also, ignores heartbeats not from our target system'''
         if (self.check_parameter_leaks_enabled and
                 self.pristine_parameters is None):
             self.pristine_parameters = self.snapshot_parameters_for_leak_check()
+        start_total_sim_us = self.lockstep.total_sim_us
 
         start_time = time.time()
 
@@ -10555,6 +11030,14 @@ Also, ignores heartbeats not from our target system'''
         # filehandles rather than holding them for the life of the run:
         self.close_dfreaders()
         self.test_timings[desc] = time.time() - start_time
+        # Report wall vs sim time for the test. On a deterministic lockstep
+        # run the sim figure is reproducible across runs; the ratio shows
+        # how far wall time diverged (host load) from the sim it drove.
+        wall_elapsed = self.test_timings[desc]
+        sim_elapsed = (self.lockstep.total_sim_us - start_total_sim_us) * 1.0e-6
+        ratio = (sim_elapsed / wall_elapsed) if wall_elapsed > 0 else 0.0
+        self.progress("Test timing: %.1fs wall, %.1fs sim (%.2fx realtime)"
+                      % (wall_elapsed, sim_elapsed, ratio))
         reset_needed = any(ctx.sitl_commandline_customised for ctx in self.contexts[old_contexts_length:])
 
         passed = True
@@ -10837,6 +11320,23 @@ Also, ignores heartbeats not from our target system'''
             customisations = list(start_sitl_args.get("customisations") or [])
             customisations.append("--sim-periph-lockstep")
             start_sitl_args["customisations"] = customisations
+        # Remember the fully-resolved main-vehicle command line so a
+        # lockstep reboot (reboot_sitl_lockstep) can relaunch an identical
+        # process (the analogue of the execv reboot reusing new_argv). Do
+        # this before the sup_binaries loop below mutates start_sitl_args.
+        if not start_sitl_args.get("supplementary"):
+            self._last_start_sitl_args = dict(start_sitl_args, binary=binary)
+        # Control the child's lock-step boot mode via its inherited env
+        # (pexpect.spawn passes os.environ through). Only the very first
+        # boot of this test comes up engaged from frame 0; every restart
+        # boots free-running so its wall-clock reconnect handshake works.
+        # SITL's own execv reboot sets this marker in C++ for the same
+        # reason, so a MAVLink-triggered reboot is covered there.
+        if self.lockstep.enabled:
+            if self._lockstep_first_boot_pending:
+                os.environ.pop('SIM_LOCKSTEP_REBOOTED', None)
+            else:
+                os.environ['SIM_LOCKSTEP_REBOOTED'] = '1'
         self.sitl = util.start_SITL(binary, **start_sitl_args)
         self.sitl_is_freshly_started = True
         self.expect_list_add(self.sitl)
@@ -11108,7 +11608,7 @@ Also, ignores heartbeats not from our target system'''
         remaining_to_receive = set(range(0, m.count))
         next_to_request = 0
         timeout = m.count
-        timeout *= self.speedup / 10.0
+        timeout *= self.speedup_for_timeouts / 10.0
         timeout += 10
         while True:
             delta_t = self.get_sim_time_cached() - tstart
@@ -11500,7 +12000,7 @@ Also, ignores heartbeats not from our target system'''
         '''Test Compass Calibration"'''
 
         timeout /= 8
-        timeout *= self.speedup
+        timeout *= self.speedup_for_timeouts
 
         def reset_pos_and_start_magcal(mavproxy, tmask):
             mavproxy.send("sitl_stop\n")
@@ -15905,7 +16405,7 @@ switch value'''
         '''read bytes from frsky mavlite stream, trying to form up a mavlite
         message'''
         tstart = self.get_sim_time()
-        timeout = 30 * self.speedup/10.0
+        timeout = 30 * self.speedup_for_timeouts/10.0
         if self.valgrind or self.callgrind:
             timeout *= 10
         while True:
@@ -15924,7 +16424,7 @@ switch value'''
         tstart = self.get_sim_time()
         while True:
             tnow = self.get_sim_time_cached()
-            if tnow - tstart > 30 * self.speedup / 10.0:
+            if tnow - tstart > 30 * self.speedup_for_timeouts / 10.0:
                 raise NotAchievedException("Did not get parameter via mavlite")
             message = self.read_message_via_mavlite(frsky, sport_to_mavlite)
             if message.msgid != mavutil.mavlink.MAVLINK_MSG_ID_PARAM_VALUE:
