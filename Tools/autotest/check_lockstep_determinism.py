@@ -4,7 +4,7 @@
 Extracts the sim-time (TimeUS) sequence of RCIN and RCOU channel
 transitions (and optionally MSG statustexts) from two onboard .BIN
 logs. Two runs of the same test under SIM_LOCKSTEP=1 SIM_DETERMINISTIC=1
-must produce IDENTICAL sequences — any divergence means an input is
+must produce IDENTICAL sequences - any divergence means an input is
 still landing on a wall-clock-determined frame.
 
 Usage:

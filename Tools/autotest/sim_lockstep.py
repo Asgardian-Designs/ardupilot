@@ -1,4 +1,4 @@
-"""Lock-step controller for the SITL ↔ Python autotest protocol.
+"""Lock-step controller for the SITL <-> Python autotest protocol.
 
 When SITL is launched with SIM_LOCKSTEP=1, its physics loop blocks each
 frame until the test driver sends a tick packet. After running one frame
@@ -39,7 +39,7 @@ class LockstepController:
     """Owns the UDP tick socket and tracks current sim_time_us.
 
     The autotest framework should construct one of these per test.
-    The SimController is INERT until ``enabled`` is set — instantiation
+    The SimController is INERT until ``enabled`` is set - instantiation
     binds the socket but does not affect SITL behavior. SITL only blocks
     on a tick if it was launched with SIM_LOCKSTEP=1; without that env
     var, sending ticks is harmless and the framework runs in legacy mode.
@@ -127,7 +127,7 @@ class LockstepController:
         """Switch from passive (wall-clock fall-through) to active
         lockstep. Send the ENGAGE packet so SITL switches into
         blocking-on-tick mode for subsequent frames. Call this once
-        SITL is known to be in its main loop — i.e. after the first
+        SITL is known to be in its main loop - i.e. after the first
         heartbeat from the autopilot has been observed.
         """
         if self.enabled and not self.engaged:
@@ -143,7 +143,7 @@ class LockstepController:
         On a first boot SITL comes up already engaged and blocks on the
         very first physics frame, so it emits nothing until we tick it.
         Before we can tick safely we must know SITL is bound and sitting
-        on a frame boundary — otherwise our first tick could be dropped
+        on a frame boundary - otherwise our first tick could be dropped
         pre-bind (desyncing the 1:1 tick/ack ratio). We learn that by
         sending HELLO probes until SITL answers HELLO_ACK, a reply that
         advances NO frame. Only then do we flip ``engaged`` on and hand
@@ -155,7 +155,7 @@ class LockstepController:
         SITL reaches frame 0, gets answered. Returns True if SITL
         reports itself engaged (the normal first-boot case), False if it
         reports free-run (caller should use the wall-clock boot path).
-        Raises TimeoutError if SITL never answers — it failed to boot.
+        Raises TimeoutError if SITL never answers - it failed to boot.
         """
         if not self.enabled:
             return False
@@ -227,7 +227,7 @@ class LockstepController:
     def _wait_ack(self):
         """Wait for a single ack. Returns sim_time_us, or None if SITL
         did not ack within ``wall_safety_s``. None is the SITL-is-dead-
-        or-rebooting signal — callers should fall through to a wall-
+        or-rebooting signal - callers should fall through to a wall-
         clock recv path so the framework's reboot detection can run.
         """
         # Bound the TOTAL wait by wall_safety_s, but read in a loop so a
@@ -301,7 +301,7 @@ class LockstepController:
 
         Rounds down to a whole number of physics frames. Always advances
         at least one frame so callers can use ``advance(0)`` as
-        ``step_one()``. Iterates sync ticks — see the note above on why
+        ``step_one()``. Iterates sync ticks - see the note above on why
         pipelining is intentionally avoided.
         """
         if not self.enabled:

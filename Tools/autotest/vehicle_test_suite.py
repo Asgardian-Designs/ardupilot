@@ -6588,8 +6588,8 @@ class TestSuite(abc.ABC):
         """Push the current RC channel values to SITL. Invoked once per
         lockstep tick (from the tick loop, before the tick is sent) so
         RC input lands on a deterministic physics frame regardless of
-        host CPU load. Drains the queue here — NOT on the wall-clock RC
-        thread — so the frame at which a just-set RC value appears is a
+        host CPU load. Drains the queue here - NOT on the wall-clock RC
+        thread - so the frame at which a just-set RC value appears is a
         pure function of the tick sequence. No-op until the RC thread
         has created the socket. See rc_thread_main for the wall-clock
         (non-lockstep) counterpart."""
@@ -6604,7 +6604,7 @@ class TestSuite(abc.ABC):
         """Flush queued outgoing MAVLink onto the TCP link. Invoked once
         per lockstep tick (from the tick loop, BEFORE the tick is sent) so
         every command lands in SITL's kernel receive buffer while SITL is
-        still blocked on the tick — giving each command a deterministic
+        still blocked on the tick - giving each command a deterministic
         frame. FIFO order preserves send order; the original (unwrapped)
         send is used so we don't re-enqueue. The parallel of
         lockstep_rc_push for MAVLink; see the send wrapper in
@@ -8658,7 +8658,7 @@ class TestSuite(abc.ABC):
     def sim_sleep(self, seconds):
         """Drop-in replacement for time.sleep() that counts SIM time, not
         wall time. Use inside the test path so the simulated world is
-        insulated from host CPU scheduling — 50x-parallel SITL on a potato
+        insulated from host CPU scheduling - 50x-parallel SITL on a potato
         and 1x SITL on a supercomputer take different wall clocks here but
         advance exactly the same sim-time budget."""
         self.delay_sim_time(seconds, reason="in place of a wall-clock sleep")
