@@ -6,6 +6,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <fcntl.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 #include <AP_HAL/AP_HAL.h>
 #include <AP_HAL/system.h>
@@ -132,6 +135,14 @@ static void run_command_on_ownpid(const char *commandname)
              (int)getpid(),
              output_filepath);
     fprintf(stderr, "Running: %s\n", cmd);
+
+#if defined(__linux__) && defined(PR_SET_PTRACER)
+    // The script attaches gdb to us. Where Yama's ptrace_scope is 1 (the
+    // Ubuntu default) only an ancestor may attach, and gdb, started below,
+    // is a descendant: name any process of ours as a tracer, so the stack
+    // can be read. We are panicking or dumping a core already.
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
 
 	if (system(cmd)) {
         fprintf(stderr, "Failed\n");
