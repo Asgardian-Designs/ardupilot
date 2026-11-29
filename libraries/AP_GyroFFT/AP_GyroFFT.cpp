@@ -30,6 +30,7 @@
 #include <AP_Motors/AP_Motors.h>
 #endif
 #include <stdio.h>
+#include <stdlib.h>
 
 extern const AP_HAL::HAL& hal;
 
@@ -585,9 +586,13 @@ void AP_GyroFFT::update_thread(void)
         uint32_t delay = constrain_int32((int16_t)_state->_window_size - (int16_t)remaining_samples, 0, _samples_per_frame)
             * 1e6 / _fft_sampling_rate_hz;
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
-        // in SITL the gyros do not run in a different thread
-        if (delay > 0) {
-            hal.scheduler->delay_microseconds(delay);
+        // in SITL the gyros do not run in a different thread. Under
+        // autotest lock-step this thread runs only when it waits, and
+        // its samples come from the main thread's frames, so it waits
+        // at least until the next frame, as on hardware
+        static const bool lockstep = getenv("SIM_LOCKSTEP") != nullptr;
+        if (delay > 0 || lockstep) {
+            hal.scheduler->delay_microseconds(MAX(delay, 1U));
         }
 #else
         hal.scheduler->delay_microseconds(MAX(delay, 1U));
