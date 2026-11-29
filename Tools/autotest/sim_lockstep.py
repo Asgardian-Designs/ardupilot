@@ -30,6 +30,7 @@ Port assignment matches SIM_Ship.cpp's instance offset convention:
 """
 
 import os
+import select
 import socket
 import struct
 import time
@@ -117,6 +118,13 @@ class LockstepController:
         # command a deterministic frame (SITL reads MAVLink and RC in the
         # same sim-time-gated _run_io_procs), independent of host load.
         self.mav_flush_hook = None
+        # Optional callables for SITL's console output: the first returns
+        # the file descriptors it arrives on, the second reads what is
+        # waiting there and returns whether it read anything. SITL blocks
+        # when its console fills, so an ack never comes while that
+        # output goes unread; waiting for an ack drains it.
+        self.output_fds_hook = None
+        self.output_drain_hook = None
         # In-band inputs for the next tick (see the module docstring):
         # the framework's RC push sets inband_rc to the 16 channel values,
         # and its MAVLink flush appends the encoded bytes to inband_serial0.
@@ -138,6 +146,11 @@ class LockstepController:
             # port (OS-assigned, high range) removes that collision entirely,
             # letting concurrency scale to SITL's -I instance cap (255).
             self._sock.bind(("127.0.0.1", 0))
+            # room for the largest tick and ack (MAX_INBAND_BYTES of
+            # serial data each way); macOS caps a datagram at the send
+            # buffer, 9216 bytes by default
+            for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                self._sock.setsockopt(socket.SOL_SOCKET, opt, 256 * 1024)
             self._sitl_addr = ("127.0.0.1", SITL_BASE_PORT + instance * 10)
 
     @classmethod
@@ -285,10 +298,27 @@ class LockstepController:
         # buffered HELLO SITL answered just before the first tick) is
         # skipped rather than mistaken for a dead-SITL signal.
         deadline = time.time() + self.wall_safety_s
+        output_fds = self.output_fds_hook() if self.output_fds_hook is not None else []
         while True:
             remaining = deadline - time.time()
             if remaining <= 0:
                 return None
+            if output_fds:
+                # read SITL's console while waiting: a console that
+                # fills (macOS's pty holds far less than Linux's) blocks
+                # SITL before it can ack
+                try:
+                    ready, _, _ = select.select([self._sock] + output_fds, [], [], remaining)
+                except (OSError, ValueError):
+                    output_fds = []
+                    continue
+                if not ready:
+                    return None
+                if self._sock not in ready:
+                    if not self.output_drain_hook():
+                        # at end of file: the process has gone
+                        output_fds = []
+                    continue
             self._sock.settimeout(remaining)
             try:
                 data, _addr = self._sock.recvfrom(65536)

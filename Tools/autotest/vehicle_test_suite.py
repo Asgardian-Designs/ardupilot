@@ -2324,6 +2324,8 @@ class TestSuite(abc.ABC):
         # SITL is waiting on frame 0 and is consumed by the handshake.
         from sim_lockstep import LockstepController
         self.lockstep = LockstepController.from_env(instance=0)
+        self.lockstep.output_fds_hook = self._lockstep_output_fds
+        self.lockstep.output_drain_hook = self._lockstep_output_drain
         self._lockstep_first_boot_pending = True
         # The fully-resolved kwargs of the most recent start_SITL, so a
         # lockstep reboot can relaunch SITL with an identical command line
@@ -4101,6 +4103,30 @@ class TestSuite(abc.ABC):
     def drain_all_pexpects(self):
         for p in self.expect_list:
             util.pexpect_drain(p)
+
+    def _lockstep_drained(self):
+        '''the consoles read while waiting for a frame's ack: all but the
+        one a test is waiting on, whose output its expect must see'''
+        waited_on = getattr(self, "_lockstep_expecting", None)
+        return [p for p in self.expect_list if p is not waited_on]
+
+    def _lockstep_output_fds(self):
+        '''the descriptors SITL's and its helpers' console output arrives on'''
+        return [p.child_fd for p in self._lockstep_drained()
+                if isinstance(getattr(p, "child_fd", None), int) and p.child_fd >= 0]
+
+    def _lockstep_output_drain(self):
+        '''read the console output waiting; False when there was none'''
+        read = False
+        for p in self._lockstep_drained():
+            try:
+                p.read_nonblocking(65536, timeout=0)
+                read = True
+            except pexpect.TIMEOUT:
+                pass
+            except Exception:  # noqa: BLE001
+                pass
+        return read
 
     def idle_hook(self, mav):
         """Called when waiting for a mavlink message."""
@@ -11588,20 +11614,26 @@ Also, ignores heartbeats not from our target system'''
                 return wall_clock_expect(pattern, timeout=timeout)
             tstart = time.time()
             next_callback = tstart + 1
-            while True:
-                try:
-                    return plain_expect(pattern, timeout=0.02)
-                except pexpect.TIMEOUT:
-                    pass
-                now = time.time()
-                if now >= tstart + timeout:
-                    print("Timed out looking for %s" % pattern)
-                    raise pexpect.TIMEOUT(timeout)
-                if lockstep.advance(self.LOCKSTEP_EXPECT_STEP_US) is None:
-                    time.sleep(0.05)  # SITL not answering: rebooting
-                if now >= next_callback:
-                    e.expect_user_callback(e)
-                    next_callback = now + 1
+            # the ack wait reads the other consoles, not this one
+            outer = getattr(self, "_lockstep_expecting", None)
+            self._lockstep_expecting = e
+            try:
+                while True:
+                    try:
+                        return plain_expect(pattern, timeout=0.02)
+                    except pexpect.TIMEOUT:
+                        pass
+                    now = time.time()
+                    if now >= tstart + timeout:
+                        print("Timed out looking for %s" % pattern)
+                        raise pexpect.TIMEOUT(timeout)
+                    if lockstep.advance(self.LOCKSTEP_EXPECT_STEP_US) is None:
+                        time.sleep(0.05)  # SITL not answering: rebooting
+                    if now >= next_callback:
+                        e.expect_user_callback(e)
+                        next_callback = now + 1
+            finally:
+                self._lockstep_expecting = outer
 
         e.expect = _expect
 
