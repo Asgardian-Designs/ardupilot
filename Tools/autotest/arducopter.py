@@ -7951,8 +7951,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 raise NotAchievedException(f"Did not find expected XKFD message at VISO_DELAY_MS={delay_ms}")
 
     def FlyMissionTwice(self):
-        '''fly a mission twice in a row without changing modes in between.
-        Seeks to show bugs in mission state machine'''
+        '''fly a mission twice in a row: a finished mission is not flown again
+        by arming, only once AUTO is entered again'''
 
         self.upload_simple_relhome_mission([
             (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 20),
@@ -7964,12 +7964,33 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.set_parameter("AUTO_OPTIONS", 3)
         self.change_mode('AUTO')
         self.wait_ready_to_arm()
-        for i in 1, 2:
-            self.progress("run %u" % i)
-            self.arm_vehicle()
-            self.wait_waypoint(num_wp-1, num_wp-1)
-            self.wait_disarmed()
-            self.delay_sim_time(20, reason="SITL to reset before next run")
+
+        self.start_subtest("The mission is flown")
+        self.arm_vehicle()
+        self.wait_waypoint(num_wp-1, num_wp-1)
+        self.wait_disarmed()
+        self.delay_sim_time(20, reason="SITL to reset before next run")
+
+        self.start_subtest("Arming again in AUTO does not fly the finished mission")
+        self.arm_vehicle()
+        tstart = self.get_sim_time()
+        while self.armed(cached=True):
+            m = self.assert_receive_message('GLOBAL_POSITION_INT')
+            if m.relative_alt > 500:
+                raise NotAchievedException("left the ground (%.1fm) on a finished mission" %
+                                           (m.relative_alt * 0.001))
+            # disarmed on the ground by DISARM_DELAY
+            if self.get_sim_time_cached() - tstart > 30:
+                raise NotAchievedException("still armed on the ground")
+        self.delay_sim_time(5, reason="settle after disarming on the ground")
+
+        self.start_subtest("Entering AUTO again makes it ready to fly")
+        self.change_mode('STABILIZE')
+        self.change_mode('AUTO')
+        self.arm_vehicle()
+        self.wait_altitude(15, 25, relative=True, timeout=60)
+        self.wait_waypoint(num_wp-1, num_wp-1)
+        self.wait_disarmed()
 
     def FlyMissionTwiceWithReset(self):
         '''Fly a mission twice in a row without changing modes in between.
@@ -29036,7 +29057,6 @@ return update()
 
     def disabled_tests(self):
         return {
-            "FlyMissionTwice": "See https://github.com/ArduPilot/ardupilot/pull/18561",
             "SMART_RTL_EnterLeave": "Causes a panic",
             "ScriptingOSD": "Requires SFML which is not available in CI",
         }
