@@ -5,9 +5,24 @@ frame until the test driver sends a tick packet. After running one frame
 SITL sends an ack containing the new sim_time. Python uses this primitive
 to advance sim time deterministically, replacing wall-clock-bounded waits.
 
-Wire protocol (8-byte tick, 16-byte ack, little-endian):
-  Python -> SITL : <I I>      magic=0x57AFE51C, advance_us
-  SITL -> Python : <I I Q>    magic=0x57AFEAC1, reserved=0, sim_time_us
+Wire protocol (little-endian):
+  Python -> SITL : <I I H H 16H> + bytes
+                              magic=0x57AFE51C, advance_us, rc_count,
+                              serial0_len, rc[16], SERIAL0 bytes
+  SITL -> Python : <I I Q H H> + bytes
+                              magic=0x57AFEAC1, reserved=0, sim_time_us,
+                              serial0_len, reserved, SERIAL0 bytes
+(SITL also accepts the plain 8-byte <I I> tick, and answers it with the
+plain 16-byte <I I Q> ack.)
+
+In-band inputs: while engaged, the tick carries the RC channel values
+(rc_count of the 16 valid) and the MAVLink bytes queued for SERIAL0,
+instead of their going out on the RC UDP socket and the SERIAL0 TCP
+link. Separate sockets are not always delivered in send order, so an
+input could land a frame early or late depending on the host; inside
+the tick it lands on that tick's frame. The same holds the other way:
+SITL sends SERIAL0's output inside the ack, and while engaged the
+framework reads its MAVLink from inband_rx instead of the TCP link.
 
 Port assignment matches SIM_Ship.cpp's instance offset convention:
   SITL bind   : 127.0.0.1:5790 + instance*10
@@ -18,6 +33,12 @@ import os
 import socket
 import struct
 import time
+
+# A tick with in-band inputs: magic, advance_us, rc_count, serial0_len,
+# rc[16], then serial0_len bytes. SERIAL0 bytes beyond MAX_INBAND_BYTES
+# wait for the following tick.
+TICK_INBAND = struct.Struct("<IIHH16H")
+MAX_INBAND_BYTES = 60000
 
 
 TICK_MAGIC = 0x57AFE51C
@@ -68,6 +89,13 @@ class LockstepController:
         # a new SITL process boots). Used for the per-test "sim elapsed"
         # timing summary.
         self.total_sim_us = 0
+        # Wall time between acks: the longest stretch since
+        # ``stall_reset()`` in which the sim made no progress, and when
+        # the last ack arrived. Under lock-step the sim moves only when
+        # the framework steps it, so a long stretch means the framework
+        # was busy or blocked elsewhere
+        self.last_ack_wall = None
+        self.max_stall_s = 0.0
         # ``engaged`` gates the tick-driven paths. On a first boot the
         # framework flips it on via ``boot_handshake()`` — SITL comes up
         # engaged from frame 0, so we tick it through boot deterministically.
@@ -89,6 +117,14 @@ class LockstepController:
         # command a deterministic frame (SITL reads MAVLink and RC in the
         # same sim-time-gated _run_io_procs), independent of host load.
         self.mav_flush_hook = None
+        # In-band inputs for the next tick (see the module docstring):
+        # the framework's RC push sets inband_rc to the 16 channel values,
+        # and its MAVLink flush appends the encoded bytes to inband_serial0.
+        self.inband_rc = None
+        self.inband_serial0 = bytearray()
+        # SERIAL0 output that came with acks, for the framework to read
+        self.inband_rx = bytearray()
+        self.inband_output = False
         self._sock = None
         if enabled:
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -205,6 +241,13 @@ class LockstepController:
             self.engaged = False
             self._drain_socket()
 
+    def forget_engaged(self) -> None:
+        """The SITL process is being stopped: stop ticking it without
+        telling it, so it stays blocked on its next tick until it is
+        gone."""
+        self.engaged = False
+        self._drain_socket()
+
     def _drain_socket(self) -> None:
         """Pull any queued packets off our recv socket so we don't
         confuse a stale ack with a fresh one on the next round-trip."""
@@ -221,7 +264,14 @@ class LockstepController:
     # -- Single tick -------------------------------------------------------
 
     def _send_tick(self, advance_us: int) -> None:
-        pkt = struct.pack("<II", TICK_MAGIC, int(advance_us))
+        rc = self.inband_rc
+        chunk = bytes(self.inband_serial0[:MAX_INBAND_BYTES])
+        del self.inband_serial0[:len(chunk)]
+        rc_values = [int(v) & 0xFFFF for v in rc][:16] if rc is not None else []
+        rc_values += [0] * (16 - len(rc_values))
+        pkt = TICK_INBAND.pack(TICK_MAGIC, int(advance_us),
+                               16 if rc is not None else 0, len(chunk),
+                               *rc_values) + chunk
         self._sock.sendto(pkt, self._sitl_addr)
 
     def _wait_ack(self):
@@ -241,7 +291,7 @@ class LockstepController:
                 return None
             self._sock.settimeout(remaining)
             try:
-                data, _addr = self._sock.recvfrom(16)
+                data, _addr = self._sock.recvfrom(65536)
             except (socket.timeout, TimeoutError):
                 return None
             except ConnectionRefusedError:
@@ -262,7 +312,11 @@ class LockstepController:
                 continue
             if magic != ACK_MAGIC or len(data) < 16:
                 return None
-            _magic, _reserved, sim_time_us = struct.unpack("<IIQ", data)
+            _magic, _reserved, sim_time_us = struct.unpack("<IIQ", data[:16])
+            if len(data) >= 20:
+                (serial0_len,) = struct.unpack("<H", data[16:18])
+                self.inband_rx.extend(data[20:20 + serial0_len])
+                self.inband_output = True
             return sim_time_us
 
     # -- Single tick (sync) -----------------------------------------------
@@ -292,9 +346,26 @@ class LockstepController:
         t = self._wait_ack()
         if t is None:
             return None
+        now = time.monotonic()
+        if self.last_ack_wall is not None:
+            self.max_stall_s = max(self.max_stall_s, now - self.last_ack_wall)
+        self.last_ack_wall = now
         self.total_sim_us += advance_us
         self.sim_time_us = t
         return self.sim_time_us
+
+    def stall_reset(self) -> None:
+        """Start measuring the longest stretch without sim progress
+        afresh, from now."""
+        self.max_stall_s = 0.0
+        self.last_ack_wall = time.monotonic()
+
+    def stall_longest_s(self) -> float:
+        """The longest stretch without sim progress since
+        ``stall_reset()``, counting the one still open."""
+        if self.last_ack_wall is None:
+            return self.max_stall_s
+        return max(self.max_stall_s, time.monotonic() - self.last_ack_wall)
 
     def advance(self, microseconds: int) -> int:
         """Advance sim by approximately N us. Returns new sim_time_us.

@@ -7842,7 +7842,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.reboot_sitl()
         # without a GPS or some sort of external prompting, AP
         # doesn't send system_time messages.  So prompt it:
-        self.mav.mav.system_time_send(int(time.time() * 1000000), 0)
+        self.mav.mav.system_time_send(self.sim_utc_usec(), 0)
         self.set_origin(old_pos)
 
         self.takeoff()
@@ -7902,7 +7902,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.reboot_sitl()
         # without a GPS or some sort of external prompting, AP
         # doesn't send system_time messages.  So prompt it:
-        self.mav.mav.system_time_send(int(time.time() * 1000000), 0)
+        self.mav.mav.system_time_send(self.sim_utc_usec(), 0)
         self.set_origin(old_pos)
 
         self.takeoff(altitude_min=5, mode='ALT_HOLD', require_absolute=False, takeoff_throttle=1800)
@@ -29031,6 +29031,22 @@ return update()
             "SMART_RTL_Repeat": "Currently fails due to issue with loop detection",
             "RTLStoppingDistanceSpeed": "Currently fails due to vehicle going off-course",
             "ScriptingOSD": "Requires SFML which is not available in CI",
+        }
+
+    def nondeterministic_tests(self):
+        # MAVProxy and peripheral programs run as separate processes,
+        # outside the lock-step tick
+        return {
+            "ArmFeatures": "arms and disarms through MAVProxy",
+            "DataFlash": "lists, erases and downloads logs through MAVProxy",
+            "DataFlashErase": "lists, erases and downloads logs through MAVProxy",
+            "Parameters": "reads MIS_OPTIONS through MAVProxy",
+            "PerfInfo": "fetches @SYS/tasks.txt over MAVFTP through MAVProxy",
+            "ReadOnlyDefaults": "loads parameters through MAVProxy",
+            "RecordThenPlayMission": "saves the mission through MAVProxy",
+            "SITLCompassCalibration": "drives the calibration model through MAVProxy",
+            "CANGPSCopterMission": "its CAN peripheral programs run outside the tick",
+            "PeriphMultiUARTTunnel": "its AP_Periph runs outside the tick",
         }
 
 

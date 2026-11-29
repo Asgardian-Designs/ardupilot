@@ -352,6 +352,11 @@ def build_tests(board,
 # list of pexpect children to close on exit
 close_list = []
 
+# SITL prints what it learns about the host (as opposed to the sim) on
+# lines starting "HOST: ". When set, this is called with the process's
+# prefix and the rest of each such line, for the test's host-state file.
+host_state_sink = None
+
 
 def pexpect_autoclose(p):
     """Mark for autoclosing."""
@@ -500,6 +505,8 @@ class PSpawnStdPrettyPrinter(object):
 
     def print_prefixed_line(self, line):
         print("%s: %s" % (self.prefix, line), file=self.output)
+        if host_state_sink is not None and line.startswith("HOST: "):
+            host_state_sink(self.prefix, line[len("HOST: "):].rstrip("\r"))
 
     def flush(self):
         pass

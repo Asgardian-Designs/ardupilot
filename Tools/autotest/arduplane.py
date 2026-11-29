@@ -8163,6 +8163,7 @@ return update()
             self.generic_mission_filepath_for_filename("flaps.txt"),
         ], checkfail=True)
         self.start_SITL()
+        self.lockstep_reconnect_after_restart()
         # run_mission.py flew a SITL of its own in this directory, so the
         # storage is not as we left it - notably the parameters the suite
         # relies on, LOG_DISARMED and the two logging rate limits, are no
