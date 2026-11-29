@@ -745,6 +745,11 @@ bool AP_SmartRTL::remove_points_by_loops(uint16_t num_points_to_remove)
             return true;
         }
 
+        // the points after the loop's start have moved, so what was said to
+        // be simplified and checked for loops holds only up to there
+        _simplify.path_points_completed = MIN(_simplify.path_points_completed, loop.start_index);
+        _prune.path_points_completed = MIN(_prune.path_points_completed, loop.start_index);
+
         // fix the indices of any existing prune loops
         // we do not check for overlapping loops because add_loops should have caught them
         for (uint16_t loop_cnt = 0; loop_cnt < i; loop_cnt++) {
