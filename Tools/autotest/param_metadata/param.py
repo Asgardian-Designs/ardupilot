@@ -124,6 +124,7 @@ known_units = {
 
              'kB'      : 'kilobytes'               ,
              'KiB'     : 'kibibytes',
+             'KiB/s'   : 'kibibytes per second',
              'MB'      : 'megabyte'                ,
              'm.m'     : 'square meter',
              'm.m/s/s' : 'square meter per square second',
