@@ -67,6 +67,9 @@ public:
 
     bool logging_started(void) const override { return _write_fd != -1; }
     void io_timer(void) override;
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    void lockstep_io(void) override;
+#endif
 
 protected:
 
@@ -115,6 +118,26 @@ private:
     ByteBuffer _writebuf{0};
     const uint16_t _writebuf_chunk = HAL_LOGGER_WRITE_CHUNK_SIZE;
     uint32_t _last_write_time;
+
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    // autotest lock-step: the buffer is written at SIM_LOG_WRATE
+    // from lockstep_io(), as an SD card would take it
+    bool _lockstep_writing = false;      // io_timer() is being called from lockstep_io()
+    bool _lockstep_may_write = false;    // this call may write to the file
+    bool _lockstep_write_failed = false; // the host refused a write; retry it
+    int _lockstep_write_errno = 0;
+    // a write the host refuses is retried for this long in wall time,
+    // then fails as it would without lock-step
+    static constexpr uint32_t LOCKSTEP_WRITE_RETRY_MS = 10000;
+    uint64_t _lockstep_refused_wall_ms = 0; // when the host first refused it, or 0
+    bool _lockstep_gave_up = false;      // refused for too long: fail as usual until a write succeeds
+    uint32_t _lockstep_bytes_written = 0;
+    uint64_t _lockstep_last_us = 0;
+    uint64_t _lockstep_credit = 0;       // bytes the card may write, times 1e6
+    uint64_t _lockstep_warn_wall_ms = 0;
+    bool lockstep_host_warning_due(void);
+    static uint64_t lockstep_wall_ms(void);
+#endif
 
     /* construct a file name given a log number. Caller must free. */
     char *_log_file_name(const uint16_t log_num) const;

@@ -187,6 +187,12 @@ public:
 
     virtual void io_timer(void) {}
 
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    // autotest lock-step: this frame's IO, done by the main thread
+    // at the end of the frame in place of the IO thread
+    virtual void lockstep_io(void) { io_timer(); }
+#endif
+
 protected:
 
     AP_Logger &_front;

@@ -320,6 +320,16 @@ public:
     void flush(void);
 #endif
 
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    // autotest lock-step: SITL calls this at the end of each frame
+    // while lock-step is engaged; the logger's IO then follows sim
+    // time and the IO thread leaves it alone
+    void lockstep_frame_io(void);
+    // and this on frames while lock-step is not engaged, handing the
+    // IO back to the IO thread
+    void lockstep_frame_io_stop(void);
+#endif
+
     void handle_mavlink_msg(class GCS_MAVLINK &, const mavlink_message_t &msg);
 
     void periodic_tasks(); // may want to split this into GCS/non-GCS duties
@@ -520,6 +530,14 @@ private:
 
     // io thread support
     bool _io_thread_started;
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    // held by whichever of the IO thread and a lock-step frame is
+    // doing the logger's IO
+    HAL_Semaphore _io_sem;
+    // true while lock-step frames do the IO
+    bool _lockstep_io;
+    uint32_t _lockstep_file_content_ms;
+#endif
 
     void start_io_thread(void);
     void io_thread();

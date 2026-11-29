@@ -28,6 +28,11 @@
 #include <AP_RTC/AP_RTC.h>
 #include <AP_Vehicle/AP_Vehicle_Type.h>
 #include <AP_AHRS/AP_AHRS.h>
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+#include <SITL/SITL.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 
 #include <AP_Math/AP_Math.h>
 #include <GCS_MAVLink/GCS.h>
@@ -84,10 +89,24 @@ void AP_Logger_File::Init()
         bufsize *= 0.9;
     }
     if (bufsize >= _writebuf_chunk && bufsize != desired_bufsize) {
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+        // a smaller buffer fills sooner, so under lock-step the host's
+        // memory would change what the sim does
+        if (getenv("SIM_LOCKSTEP") != nullptr) {
+            AP_HAL::panic("AP_Logger: host could not allocate the %u byte log buffer under lock-step",
+                          (unsigned)desired_bufsize);
+        }
+#endif
         DEV_PRINTF("AP_Logger: reduced buffer %u/%u\n", (unsigned)bufsize, (unsigned)desired_bufsize);
     }
 
     if (!_writebuf.get_size()) {
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+        if (getenv("SIM_LOCKSTEP") != nullptr) {
+            AP_HAL::panic("AP_Logger: host could not allocate the %u byte log buffer under lock-step",
+                          (unsigned)desired_bufsize);
+        }
+#endif
         DEV_PRINTF("Out of memory for logging\n");
         return;
     }
@@ -946,17 +965,35 @@ void AP_Logger_File::io_timer(void)
         // least once per 2 seconds if data is available
         return;
     }
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    if (_lockstep_writing && !_lockstep_may_write) {
+        // the modelled card is still busy with earlier writes
+        return;
+    }
+#endif
 
 #if !AP_FILESYSTEM_LITTLEFS_ENABLED // too expensive on littlefs, rely on ENOSPC below
     if (tnow - _free_space_last_check_time > _free_space_check_interval) {
         _free_space_last_check_time = tnow;
         last_io_operation = "disk_space_avail";
         if (disk_space_avail() < _free_space_min_avail && disk_space() > 0) {
-            DEV_PRINTF("Out of space for logging\n");
-            stop_logging();
-            _open_error_ms = AP_HAL::millis(); // prevent logging starting again for 5s
-            last_io_operation = "";
-            return;
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+            if (_lockstep_writing) {
+                // under lock-step the host's free space must not
+                // change what the sim does: warn and carry on
+                if (lockstep_host_warning_due()) {
+                    ::fprintf(stderr, "HOST: AP_Logger: host disk is nearly full (%lld bytes free); logging carries on under lock-step\n",
+                              (long long)disk_space_avail());
+                }
+            } else
+#endif
+            {
+                DEV_PRINTF("Out of space for logging\n");
+                stop_logging();
+                _open_error_ms = AP_HAL::millis(); // prevent logging starting again for 5s
+                last_io_operation = "";
+                return;
+            }
         }
         last_io_operation = "";
     }
@@ -981,6 +1018,13 @@ void AP_Logger_File::io_timer(void)
     }
 #endif
     last_io_operation = "write";
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    if (_lockstep_writing) {
+        // a timed take on the main thread would step sim frames from
+        // inside this one; nothing holds the semaphore for long
+        write_fd_semaphore.take_blocking();
+    } else
+#endif
     if (!write_fd_semaphore.take(1)) {
         return;
     }
@@ -996,6 +1040,21 @@ void AP_Logger_File::io_timer(void)
 
     ssize_t nwritten = AP::FS().write(_write_fd, head, nbytes);
     last_io_operation = "";
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    if (nwritten <= 0 && _lockstep_writing && !_lockstep_gave_up) {
+        // the host refused the write; under lock-step that must not
+        // change what the sim does, so lockstep_io() retries it
+        _lockstep_write_failed = true;
+        _lockstep_write_errno = errno;
+        write_fd_semaphore.give();
+        return;
+    }
+    if (nwritten > 0) {
+        _lockstep_bytes_written += nwritten;
+        _lockstep_refused_wall_ms = 0;
+        _lockstep_gave_up = false;
+    }
+#endif
     if (nwritten <= 0) {
         if (errno == ENOSPC) {
             DEV_PRINTF("Out of space for logging\n");
@@ -1041,6 +1100,96 @@ void AP_Logger_File::io_timer(void)
 
     write_fd_semaphore.give();
 }
+
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+/*
+  autotest lock-step: called by the main thread at the end of each
+  frame in place of the IO thread's io_timer() calls.
+
+  The buffer is written to the file at SIM_LOG_WRATE KiB per second
+  of sim time, modelling the flight controller's SD card: the card
+  writes a chunk at a time, as io_timer() does on hardware, and is
+  then busy for as long as that chunk takes at the modelled rate.
+  The buffer keeps its full LOG_FILE_BUFSIZE and fills when logging
+  outpaces the card, so the bytes logged, and any that are dropped,
+  depend only on sim time and never on the host. SIM_LOG_WRATE=0
+  writes every whole chunk out each frame.
+ */
+void AP_Logger_File::lockstep_io(void)
+{
+    const uint64_t now_us = AP_HAL::micros64();
+    const SITL::SIM *sitl = AP::sitl();
+    const uint32_t rate_kibs = sitl == nullptr ? 0 : uint32_t(MAX(sitl->log_write_rate_kibs.get(), 0));
+    // the card's time to write, in bytes times 1e6 so it stays exact;
+    // an idle card cannot bank more than one chunk's worth
+    const uint64_t credit_max = uint64_t(_writebuf_chunk) * 1000000U;
+    if (_lockstep_last_us != 0 && now_us > _lockstep_last_us) {
+        _lockstep_credit += uint64_t(rate_kibs) * 1024U * (now_us - _lockstep_last_us);
+        _lockstep_credit = MIN(_lockstep_credit, credit_max);
+    }
+    _lockstep_last_us = now_us;
+
+    _lockstep_writing = true;
+    while (true) {
+        // the next write is at most one chunk, of whatever is buffered
+        const uint32_t next_write = MIN(_writebuf.available(), uint32_t(_writebuf_chunk));
+        _lockstep_may_write = rate_kibs == 0 || _lockstep_credit >= uint64_t(next_write) * 1000000U;
+        const uint32_t written_before = _lockstep_bytes_written;
+        io_timer();
+        if (_lockstep_write_failed) {
+            // the host's disk, not the sim: wait for it in wall time
+            _lockstep_write_failed = false;
+            const uint64_t now_wall_ms = lockstep_wall_ms();
+            if (_lockstep_refused_wall_ms == 0) {
+                _lockstep_refused_wall_ms = now_wall_ms;
+            } else if (now_wall_ms - _lockstep_refused_wall_ms >= LOCKSTEP_WRITE_RETRY_MS) {
+                // a full disk may never take it: write once more and,
+                // if refused, fail as the logger does without
+                // lock-step, well inside the test driver's wait for
+                // this frame's ack
+                ::fprintf(stderr, "HOST: AP_Logger: host refused log writes for %u s (%s); giving up, so this run's log depends on the host\n",
+                          unsigned(LOCKSTEP_WRITE_RETRY_MS / 1000U), strerror(_lockstep_write_errno));
+                _lockstep_gave_up = true;
+                continue;
+            }
+            if (lockstep_host_warning_due()) {
+                ::fprintf(stderr, "HOST: AP_Logger: host refused a log write (%s); retrying so lock-step is unaffected\n",
+                          strerror(_lockstep_write_errno));
+            }
+            ::usleep(1000);
+            continue;
+        }
+        const uint32_t written = _lockstep_bytes_written - written_before;
+        if (rate_kibs != 0) {
+            _lockstep_credit -= MIN(_lockstep_credit, uint64_t(written) * 1000000U);
+        }
+        if (written == 0 || !_lockstep_may_write) {
+            break;
+        }
+    }
+    _lockstep_writing = false;
+}
+
+uint64_t AP_Logger_File::lockstep_wall_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000U + ts.tv_nsec / 1000000U;
+}
+
+/*
+  rate-limit warnings about the host to one every 10s of wall time
+ */
+bool AP_Logger_File::lockstep_host_warning_due(void)
+{
+    const uint64_t wall_ms = lockstep_wall_ms();
+    if (_lockstep_warn_wall_ms != 0 && wall_ms - _lockstep_warn_wall_ms < 10000U) {
+        return false;
+    }
+    _lockstep_warn_wall_ms = wall_ms;
+    return true;
+}
+#endif  // CONFIG_HAL_BOARD == HAL_BOARD_SITL
 
 bool AP_Logger_File::io_thread_alive() const
 {

@@ -1487,7 +1487,16 @@ void AP_Logger::io_thread(void)
 
         last_run_us = AP_HAL::micros();
 
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+        {
+            WITH_SEMAPHORE(_io_sem);
+            if (!_lockstep_io) {
+                FOR_EACH_BACKEND(io_timer());
+            }
+        }
+#else
         FOR_EACH_BACKEND(io_timer());
+#endif
 
         if (now - last_stack_us > 100000U) {
             last_stack_us = now;
@@ -1501,10 +1510,55 @@ void AP_Logger::io_thread(void)
             done_crash_dump_save = check_crash_dump_save();
         }
 #if HAL_LOGGER_FILE_CONTENTS_ENABLED
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+        {
+            WITH_SEMAPHORE(_io_sem);
+            if (!_lockstep_io) {
+                file_content_update();
+            }
+        }
+#else
         file_content_update();
+#endif
 #endif
     }
 }
+
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+/*
+  autotest lock-step: do the logger's IO from the main thread at the
+  end of each frame, so what is written, and when, depends only on
+  sim time. The IO thread wakes at most once per wall-clock
+  millisecond in SITL, so left to it the buffer's fill level would
+  depend on the host's speed and load.
+ */
+void AP_Logger::lockstep_frame_io(void)
+{
+    WITH_SEMAPHORE(_io_sem);
+    const uint32_t now_ms = AP_HAL::millis();
+    if (!_lockstep_io) {
+        _lockstep_io = true;
+        _lockstep_file_content_ms = now_ms;
+    }
+    FOR_EACH_BACKEND(lockstep_io());
+#if HAL_LOGGER_FILE_CONTENTS_ENABLED
+    // the IO thread calls this at about 100Hz on hardware
+    while (now_ms - _lockstep_file_content_ms >= 10) {
+        _lockstep_file_content_ms += 10;
+        file_content_update();
+    }
+#endif
+}
+
+void AP_Logger::lockstep_frame_io_stop(void)
+{
+    if (!_lockstep_io) {
+        return;
+    }
+    WITH_SEMAPHORE(_io_sem);
+    _lockstep_io = false;
+}
+#endif  // CONFIG_HAL_BOARD == HAL_BOARD_SITL
 
 // start the update thread
 void AP_Logger::start_io_thread(void)
