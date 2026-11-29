@@ -2476,11 +2476,13 @@ class TestSuite(abc.ABC):
         # speed. Wall-clock timeouts must be scaled up generously.
         self.deterministic = os.environ.get('SIM_DETERMINISTIC', '0') == '1'
         if self.deterministic and not os.environ.get('SIM_START_TIME'):
-            # Every SITL this autotest run starts, reboots included, starts
-            # on the same UTC second (SITL reads SIM_START_TIME under
-            # SIM_DETERMINISTIC). A caller comparing several runs sets it
-            # once for all of them.
-            os.environ['SIM_START_TIME'] = str(int(time.time()))
+            # Every SITL any autotest run starts, reboots included, starts
+            # on this same UTC second, so a run can be repeated, and
+            # compared with any other, however long after it. SITL reads
+            # SIM_START_TIME under SIM_DETERMINISTIC. 2026-07-01 12:00, a
+            # Wednesday: no test comes near the end of a day, of a GPS
+            # week or of a month.
+            os.environ['SIM_START_TIME'] = '1782907200'
         # SIM_LOCKSTEP: Python-driven sim-time advancement. When enabled,
         # the framework binds a UDP tick socket to SITL and ticks the
         # physics loop one frame at a time, replacing wall-clock-bounded

@@ -21733,6 +21733,65 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         # we are not at the home location - reboot so the next test starts there
         self.reboot_sitl()
 
+    def start_time_from_log(self, path):
+        '''the UNIX second a run started on, from its dataflash log alone: the
+        simulated GPS reports the start plus sim time'''
+        dfreader = self.dfreader_for_path(path)
+        while True:
+            m = dfreader.recv_match(type='GPS')
+            if m is None:
+                raise NotAchievedException("No GPS time in %s" % path)
+            if m.GWk != 0:
+                # GPS time starts in 1980 and is 18 leap seconds ahead of UTC
+                utc = 315964800 + m.GWk * 604800 + m.GMS * 0.001 - 18
+                return int(round(utc - m.TimeUS * 1.0e-6))
+
+    def LogReproducesRun(self):
+        '''A flight is repeated from what its log holds, whatever its date'''
+        old_start = os.environ.get('SIM_START_TIME')
+
+        def fly(start):
+            os.environ['SIM_START_TIME'] = str(start)
+            # the state of ours that a flight's log shows
+            self.set_rc_default()
+            self.timesync_number = 137
+            self.reset_SITL_commandline()
+            self.wait_ready_to_arm()
+            m = self.assert_receive_message('SYSTEM_TIME')
+            utc = m.time_unix_usec * 1.0e-6 - m.time_boot_ms * 1.0e-3
+            if abs(utc - start) > 1:
+                raise NotAchievedException("Vehicle's clock started at %f, want %u" % (utc, start))
+            self.takeoff(10, mode='ALT_HOLD')
+            self.delay_sim_time(5, reason="hover to put a flight in the log")
+            self.land_and_disarm()
+            path = self.current_onboard_log_filepath()
+            # a log is complete once SITL stops, which is done the same way
+            # after each flight
+            self.reset_SITL_commandline()
+            return path
+
+        try:
+            # the date of every test, and one past 2038, which an int of
+            # 32 bits does not hold: 2045-03-01 12:00
+            for start in 1782907200, 2371982400:
+                first = fly(start)
+                found = self.start_time_from_log(first)
+                if found != start:
+                    raise NotAchievedException("The log gives a start time of %u, want %u" % (found, start))
+                second = fly(found)
+                if not self.lockstep.enabled:
+                    self.progress("Not in lock-step: the logs are not to be compared")
+                    continue
+                with open(first, "rb") as f1, open(second, "rb") as f2:
+                    if f1.read() != f2.read():
+                        raise NotAchievedException("%s and %s differ" % (first, second))
+        finally:
+            if old_start is None:
+                os.environ.pop('SIM_START_TIME', None)
+            else:
+                os.environ['SIM_START_TIME'] = old_start
+            self.reset_SITL_commandline()
+
     def GroundEffectCompensation_takeOffExpected(self):
         '''Test EKF's handling of takeoff-expected'''
         self.change_mode('ALT_HOLD')
@@ -23884,6 +23943,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.EKFYawResetLogged,
             self.RTLYaw,
             self.DataFlash,
+            self.LogReproducesRun,
             self.Callisto,
             self.ModelDefaults,
             self.ModeAllowsEntryWhenNoPilotInput,
