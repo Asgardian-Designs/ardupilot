@@ -7,6 +7,8 @@
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL && !defined(HAL_BUILD_AP_PERIPH)
 
 #include <stdlib.h>
+#include <errno.h>
+#include <sys/socket.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -26,6 +28,17 @@ bool Lockstep::init(uint8_t instance)
     _sock.set_blocking(true);
     if (!_sock.bind("127.0.0.1", port)) {
         ::fprintf(stderr, "Lockstep: failed to bind UDP %u\n", (unsigned)port);
+        ::exit(1);
+    }
+    // an ack carries up to MAX_ACK_SERIAL0 bytes of SERIAL0 output and a
+    // tick as much input. macOS caps a UDP datagram at the socket's send
+    // buffer, 9216 bytes by default (net.inet.udp.maxdgram), so larger
+    // acks failed there and the driver waited on them
+    const int bufsize = 256 * 1024;
+    const int fd = _sock.get_read_fd();
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize)) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize)) != 0) {
+        ::fprintf(stderr, "Lockstep: could not size the tick socket's buffers: %s\n", strerror(errno));
         ::exit(1);
     }
     _enabled = true;
