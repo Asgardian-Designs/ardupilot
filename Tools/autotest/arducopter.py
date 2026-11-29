@@ -29038,7 +29038,6 @@ return update()
         return {
             "FlyMissionTwice": "See https://github.com/ArduPilot/ardupilot/pull/18561",
             "SMART_RTL_EnterLeave": "Causes a panic",
-            "SMART_RTL_Repeat": "Currently fails due to issue with loop detection",
             "ScriptingOSD": "Requires SFML which is not available in CI",
         }
 
