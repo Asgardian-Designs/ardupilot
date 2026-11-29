@@ -26,6 +26,9 @@
 #include <AP_Filesystem/AP_Filesystem.h>
 #include <AP_Filesystem/posix_compat.h>
 #include <AP_AdvancedFailsafe/AP_AdvancedFailsafe.h>
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+#include <AP_HAL_SITL/LockstepThreads.h>
+#endif
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_LINUX
 #include <AP_HAL_Linux/Scheduler.h>
@@ -297,6 +300,13 @@ void Replay::setup()
 void Replay::loop()
 {
     if (!reader.update()) {
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+        // under lock-step all that was logged is written, so the output
+        // log does not end wherever the IO thread had got to
+        if (HALSITL::LockstepThreads::enabled()) {
+            AP::logger().flush();
+        }
+#endif
 #if CONFIG_HAL_BOARD == HAL_BOARD_LINUX
     // If we don't tear down the threads then they continue to access
     // global state during object destruction.

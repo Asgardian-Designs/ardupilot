@@ -2,6 +2,7 @@
   Lockstep tick socket implementation.
  */
 #include "Lockstep.h"
+#include "Scheduler.h"
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL && !defined(HAL_BUILD_AP_PERIPH)
 
@@ -77,6 +78,51 @@ uint32_t Lockstep::handle_packet(uint32_t magic, uint32_t advance_us)
     }
 }
 
+bool Lockstep::receive_packet(uint32_t timeout_ms, uint32_t &magic, uint32_t &advance_us)
+{
+    // wait in slices: a SIGTERM that comes while a frame runs interrupts no
+    // wait, and a stopped driver sends no tick to end the next one, so the
+    // request to exit is looked for between slices
+    constexpr uint32_t SLICE_MS = 100;
+    uint32_t waited_ms = 0;
+    ssize_t n;
+    do {
+        const uint32_t slice_ms = timeout_ms - waited_ms < SLICE_MS ? timeout_ms - waited_ms : SLICE_MS;
+        n = _sock.recv(_rxbuf, sizeof(_rxbuf), slice_ms);
+        waited_ms += slice_ms;
+    } while (n < 0 && waited_ms < timeout_ms && !HALSITL::Scheduler::_should_exit);
+    if (n < 8) {
+        return false;
+    }
+    memcpy(&magic, &_rxbuf[0], 4);
+    memcpy(&advance_us, &_rxbuf[4], 4);
+    if (magic != TICK_MAGIC) {
+        return n == 8;
+    }
+    _rc_count = 0;
+    _serial0_len = 0;
+    if (n == 8) {
+        return true;
+    }
+    if (n < TICK_INBAND_HEADER_LEN) {
+        ::fprintf(stderr, "Lockstep: short tick (n=%zd)\n", (long)n);
+        return false;
+    }
+    uint16_t rc_count, serial0_len;
+    memcpy(&rc_count, &_rxbuf[8], 2);
+    memcpy(&serial0_len, &_rxbuf[10], 2);
+    if (rc_count > 16 || TICK_INBAND_HEADER_LEN + serial0_len != n) {
+        ::fprintf(stderr, "Lockstep: malformed tick (n=%zd rc=%u len=%u)\n",
+                  (long)n, (unsigned)rc_count, (unsigned)serial0_len);
+        return false;
+    }
+    memcpy(_rc, &_rxbuf[12], sizeof(_rc));
+    _rc_count = rc_count;
+    _serial0_len = serial0_len;
+    _inband_peer = true;
+    return true;
+}
+
 uint32_t Lockstep::per_frame_pump(void)
 {
     _ticked_this_frame = false;
@@ -84,10 +130,8 @@ uint32_t Lockstep::per_frame_pump(void)
         return 0;
     }
 
-    struct __attribute__((packed)) {
-        uint32_t magic;
-        uint32_t advance_us;
-    } pkt {};
+    uint32_t magic = 0;
+    uint32_t advance_us = 0;
 
     if (_engaged) {
         // Engaged: block until Python sends a TICK. Long wall-safety
@@ -98,12 +142,18 @@ uint32_t Lockstep::per_frame_pump(void)
         // real tick boundary (e.g. a stray ENGAGE arriving during
         // engaged mode just gets logged & swallowed).
         for (;;) {
-            const ssize_t n = _sock.recv(&pkt, sizeof(pkt), WALL_TIMEOUT_MS);
-            if (n != (ssize_t)sizeof(pkt)) {
-                ::fprintf(stderr, "Lockstep: bad tick (n=%zd)\n", (long)n);
+            if (!receive_packet(WALL_TIMEOUT_MS, magic, advance_us)) {
+                if (HALSITL::Scheduler::_should_exit) {
+                    // SIGTERM/SIGINT interrupted the wait: stop at the
+                    // frame the driver reached rather than run another
+                    // one, so the run ends at the same frame every time
+                    ::fprintf(stderr, "Exitting\n");
+                    exit(0);
+                }
+                ::fprintf(stderr, "Lockstep: bad or missing tick\n");
                 return 0;
             }
-            if (pkt.magic == HELLO_MAGIC) {
+            if (magic == HELLO_MAGIC) {
                 // Readiness probe during the boot handshake. Reply and
                 // keep waiting for the real advance signal — a HELLO
                 // must NOT advance a frame, so the tick/ack ratio stays
@@ -112,8 +162,8 @@ uint32_t Lockstep::per_frame_pump(void)
                 send_hello_ack();
                 continue;
             }
-            const uint32_t advance = handle_packet(pkt.magic, pkt.advance_us);
-            if (pkt.magic == TICK_MAGIC) {
+            const uint32_t advance = handle_packet(magic, advance_us);
+            if (magic == TICK_MAGIC) {
                 _ticked_this_frame = true;
                 return advance;
             }
@@ -132,11 +182,10 @@ uint32_t Lockstep::per_frame_pump(void)
     // either way. This keeps SITL free-running during setup() while
     // still detecting an ENGAGE if Python just sent one.
     for (int i = 0; i < 16; i++) {
-        const ssize_t n = _sock.recv(&pkt, sizeof(pkt), 0);
-        if (n != (ssize_t)sizeof(pkt)) {
+        if (!receive_packet(0, magic, advance_us)) {
             break;
         }
-        if (pkt.magic == HELLO_MAGIC) {
+        if (magic == HELLO_MAGIC) {
             // HELLO while free-running (e.g. a probe that arrived before
             // an ENGAGE): acknowledge readiness. Do not engage here — the
             // ENGAGE packet is what flips modes; HELLO is purely a "are
@@ -145,7 +194,7 @@ uint32_t Lockstep::per_frame_pump(void)
             send_hello_ack();
             continue;
         }
-        handle_packet(pkt.magic, pkt.advance_us);
+        handle_packet(magic, advance_us);
         if (_engaged) {
             // We just engaged. Subsequent frames will block. For THIS
             // frame, return 0 so SITL runs normally; the next frame
@@ -159,19 +208,29 @@ uint32_t Lockstep::per_frame_pump(void)
     return 0;
 }
 
-void Lockstep::send_ack(uint64_t sim_time_us)
+void Lockstep::send_ack(uint64_t sim_time_us, const uint8_t *serial0, uint16_t serial0_len)
 {
     if (!_enabled || !_engaged || !_have_peer || !_ticked_this_frame) {
         return;
     }
-    struct __attribute__((packed)) {
-        uint32_t magic;
-        uint32_t reserved;
-        uint64_t sim_time_us;
-    } pkt {};
-    pkt.magic = ACK_MAGIC;
-    pkt.reserved = 0;
-    pkt.sim_time_us = sim_time_us;
+    const uint32_t magic = ACK_MAGIC;
+    const uint32_t reserved = 0;
+    memcpy(&_ackbuf[0], &magic, 4);
+    memcpy(&_ackbuf[4], &reserved, 4);
+    memcpy(&_ackbuf[8], &sim_time_us, 8);
+    size_t len = 16;
+    if (_inband_peer) {
+        if (serial0_len > MAX_ACK_SERIAL0) {
+            serial0_len = MAX_ACK_SERIAL0;
+        }
+        const uint16_t pad = 0;
+        memcpy(&_ackbuf[16], &serial0_len, 2);
+        memcpy(&_ackbuf[18], &pad, 2);
+        if (serial0_len > 0) {
+            memcpy(&_ackbuf[20], serial0, serial0_len);
+        }
+        len = 20 + serial0_len;
+    }
 
     const char *ip = nullptr;
     uint16_t port = 0;
@@ -179,7 +238,7 @@ void Lockstep::send_ack(uint64_t sim_time_us)
     if (ip == nullptr || port == 0) {
         return;
     }
-    _sock.sendto(&pkt, sizeof(pkt), ip, port);
+    _sock.sendto(_ackbuf, len, ip, port);
 }
 
 void Lockstep::send_hello_ack(void)

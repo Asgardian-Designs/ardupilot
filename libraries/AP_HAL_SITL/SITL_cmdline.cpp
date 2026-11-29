@@ -325,6 +325,15 @@ void SITL_State::_parse_command_line(int argc, char * const argv[])
     static struct timeval first_tv;
     gettimeofday(&first_tv, nullptr);
     time_t start_time_UTC = first_tv.tv_sec;
+    if (getenv("SIM_DETERMINISTIC") != nullptr) {
+        // reproducible runs share one start time, SIM_START_TIME (UNIX
+        // seconds), chosen by the test driver from the wall clock once
+        // for all the runs it compares; --start-time still overrides
+        const char *start = getenv("SIM_START_TIME");
+        if (start != nullptr && atoll(start) > 0) {
+            start_time_UTC = (time_t)atoll(start);
+        }
+    }
     const bool is_example = (APM_BUILD_TYPE(APM_BUILD_Replay) || APM_BUILD_TYPE(APM_BUILD_UNKNOWN)) &&
                             !model_command_line_enabled;
 
@@ -449,6 +458,7 @@ void SITL_State::_parse_command_line(int argc, char * const argv[])
         {0, false, 0, 0}
     };
 
+    _no_vehicle = is_example;
     if (is_example) {
         model_str = "novehicle";
         HALSITL::UARTDriver::_console = true;

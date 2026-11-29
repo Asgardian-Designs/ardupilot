@@ -21,6 +21,8 @@
 
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -1045,6 +1047,10 @@ void UARTDriver::handle_writing_from_writebuffer_to_device(bool ignore_baudlimit
         _check_reconnect();
         return;
     }
+    if (_lockstep_inband_tx) {
+        // output leaves with the lock-step ack (lockstep_take_tx)
+        return;
+    }
     ssize_t nwritten = 0;
     uint32_t max_bytes = 10000;
 #if !defined(HAL_BUILD_AP_PERIPH)
@@ -1228,6 +1234,23 @@ void UARTDriver::handle_reading_from_device_to_readbuffer()
         _readbuffer.write((uint8_t *)buf, nread);
         _receive_timestamp = AP_HAL::micros64();
     }
+}
+
+uint32_t UARTDriver::lockstep_inject_rx(const uint8_t *data, uint32_t len)
+{
+    const uint32_t n = _readbuffer.write(data, len);
+    if (n > 0) {
+        _receive_timestamp = AP_HAL::micros64();
+    }
+    return n;
+}
+
+uint32_t UARTDriver::lockstep_take_tx(uint8_t *data, uint32_t len)
+{
+    WITH_SEMAPHORE(write_mtx);
+    const uint32_t n = _writebuffer.read(data, len);
+    _tx_stats_bytes += n;
+    return n;
 }
 
 void UARTDriver::_timer_tick(void)
@@ -1437,13 +1460,29 @@ void UARTDriver::uart_info(ExpandingString &str, StatsTracker &stats, const uint
     const uint32_t tx_bytes = stats.tx.update(_tx_stats_bytes);
     const uint32_t rx_bytes = stats.rx.update(_rx_stats_bytes);
 
+    const char *path = _sitlState->_serial_path[_portNumber];
+    // under autotest lock-step the port number depends on the instance the
+    // test runs as, and this text is logged (@SYS/uarts.txt): keep the
+    // kind of port, not its number
+    static const bool lockstep = getenv("SIM_LOCKSTEP") != nullptr;
+    const char *colon = path != nullptr ? strchr(path, ':') : nullptr;
+    if (lockstep && colon != nullptr && isdigit((unsigned char)colon[1])) {
+        str.printf("TX=%8u RX=%8u TXBD=%6u RXBD=%6u %s (%.*s:*)\n",
+                    unsigned(tx_bytes),
+                    unsigned(rx_bytes),
+                    unsigned((tx_bytes * 10000) / dt_ms),
+                    unsigned((rx_bytes * 10000) / dt_ms),
+                    _connected ? "connected    " : "not connected",
+                    int(colon - path), path);
+        return;
+    }
     str.printf("TX=%8u RX=%8u TXBD=%6u RXBD=%6u %s (%s)\n",
                 unsigned(tx_bytes),
                 unsigned(rx_bytes),
                 unsigned((tx_bytes * 10000) / dt_ms),
                 unsigned((rx_bytes * 10000) / dt_ms),
                 _connected ? "connected    " : "not connected",
-                _sitlState->_serial_path[_portNumber]);
+                path);
 }
 #endif
 

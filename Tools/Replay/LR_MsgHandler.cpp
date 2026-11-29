@@ -3,6 +3,9 @@
 #include "Replay.h"
 
 #include <AP_DAL/AP_DAL.h>
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+#include <AP_HAL_SITL/LockstepThreads.h>
+#endif
 
 #include <cinttypes>
 #include <cstddef>
@@ -40,6 +43,14 @@ void LR_MsgHandler_RFRH::process_message(uint8_t *msgbytes)
 {
     MSG_CREATE(RFRH, msgbytes);
     AP::dal().handle_message(msg);
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    // under lock-step the clock is the log's: each frame moves it to the
+    // frame's time, and Replay's threads (the logger's IO) take their
+    // turns then, so what Replay writes, and when, comes from the log
+    if (HALSITL::LockstepThreads::enabled() && msg.time_us > AP_HAL::micros64()) {
+        hal.scheduler->stop_clock(msg.time_us);
+    }
+#endif
 }
 
 void LR_MsgHandler_RFRF::process_message(uint8_t *msgbytes)

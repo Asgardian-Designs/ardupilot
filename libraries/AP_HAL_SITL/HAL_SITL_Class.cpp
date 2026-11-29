@@ -309,7 +309,13 @@ void HAL_SITL::run(int argc, char * const argv[], Callbacks* callbacks) const
             fill_stack_nan();
         }
         callbacks->loop();
-        HALSITL::Scheduler::_run_io_procs();
+        // Under lock-step the frame's ack has already gone out by now, so
+        // the autotest driver is running concurrently: serial I/O here
+        // would read or write whatever the host scheduling allowed. The
+        // I/O procs run inside each frame instead (Scheduler::stop_clock).
+        if (!_sitl_state->lockstep_engaged()) {
+            HALSITL::Scheduler::_run_io_procs();
+        }
 
         uint32_t now = AP_HAL::millis();
         if (now - last_watchdog_save >= 100 && using_watchdog) {

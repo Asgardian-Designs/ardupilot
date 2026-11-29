@@ -30,6 +30,8 @@
 #include <AP_HAL/utility/Socket_native.h>
 
 #include <AP_HAL/SIMState.h>
+#include <AP_Logger/AP_Logger.h>
+#include "LockstepThreads.h"
 
 extern const AP_HAL::HAL& hal;
 
@@ -48,8 +50,12 @@ void SITL_State::_sitl_setup()
 
     // Bind the lock-step tick socket BEFORE the rest of the model is
     // wired up so the autotest driver can start ticking immediately.
-    // No-op if SIM_LOCKSTEP env var is unset.
-    _lockstep.init(_instance);
+    // No-op if SIM_LOCKSTEP env var is unset. A program that simulates
+    // no vehicle (Replay, the examples) has no driver to tick it, and
+    // never binds it
+    if (!_no_vehicle) {
+        _lockstep.init(_instance);
+    }
 
     _sitl = AP::sitl();
 
@@ -101,6 +107,56 @@ void SITL_State::_sitl_setup()
 /*
   step the FDM by one time step
  */
+/*
+  Autotest lock-step: apply the inputs that came with this frame's tick.
+  RC values go to the UDP RC backend (SIM::lockstep_rc), which uses them
+  in place of its socket while lock-step is engaged; SERIAL0 bytes go
+  into SERIAL0's read buffer, any that do not fit following on later
+  frames in order.
+ */
+void SITL_State::lockstep_apply_inband_inputs(void)
+{
+    if (_sitl == nullptr) {
+        return;
+    }
+    // SERIAL0 output goes in the acks to a driver that sends in-band
+    // ticks; set before this frame's I/O so none of it takes the socket
+    auto *serial0 = static_cast<HALSITL::UARTDriver *>(hal.serial(0));
+    serial0->lockstep_set_inband_tx(_lockstep.engaged() && _lockstep.inband_peer());
+    if (!_lockstep.engaged()) {
+        _sitl->lockstep_rc_count = 0;
+        return;
+    }
+    if (_lockstep.ticked_this_frame()) {
+        if (_lockstep.rc_count() > 0) {
+            memcpy(_sitl->lockstep_rc, _lockstep.rc_values(), sizeof(_sitl->lockstep_rc));
+            _sitl->lockstep_rc_count = _lockstep.rc_count();
+        }
+        uint16_t len = 0;
+        const uint8_t *bytes = _lockstep.serial0_bytes(len);
+        if (len > sizeof(_lockstep_serial0_pending) - _lockstep_serial0_pending_len) {
+            if (!_lockstep_serial0_overflow_warned) {
+                _lockstep_serial0_overflow_warned = true;
+                ::fprintf(stderr, "Lockstep: SERIAL0 input backlog full; dropping %u bytes\n",
+                          (unsigned)len);
+            }
+        } else {
+            memcpy(&_lockstep_serial0_pending[_lockstep_serial0_pending_len], bytes, len);
+            _lockstep_serial0_pending_len += len;
+        }
+    }
+    if (_lockstep_serial0_pending_len > 0) {
+        auto *uart = static_cast<HALSITL::UARTDriver *>(hal.serial(0));
+        const uint32_t n = uart->lockstep_inject_rx(_lockstep_serial0_pending,
+                                                    _lockstep_serial0_pending_len);
+        if (n > 0) {
+            memmove(_lockstep_serial0_pending, &_lockstep_serial0_pending[n],
+                    _lockstep_serial0_pending_len - n);
+            _lockstep_serial0_pending_len -= n;
+        }
+    }
+}
+
 void SITL_State::_fdm_input_step(void)
 {
     _fdm_input_local();
@@ -277,6 +333,7 @@ void SITL_State::_fdm_input_local(void)
                 srandom(seed);
             }
         }
+        lockstep_apply_inband_inputs();
     }
 
     struct sitl_input input;
@@ -327,7 +384,35 @@ void SITL_State::_fdm_input_local(void)
     // Python now knows sim_time has advanced and may read any messages
     // SITL emitted during this frame.
     if (_lockstep.enabled()) {
-        _lockstep.send_ack(_sitl->state.timestamp_us);
+        // the threads due at this sim time run now, one at a time, so
+        // what they log and send is part of this frame
+        if (LockstepThreads::enabled()) {
+            LockstepThreads::run_due(AP_HAL::micros64());
+        }
+#if HAL_LOGGING_ENABLED
+        // the logger's IO follows sim time while lock-step is engaged,
+        // and is done before the ack so the frame is complete with it
+        AP_Logger *logger = AP_Logger::get_singleton();
+        if (logger != nullptr) {
+            if (_lockstep.engaged()) {
+                // file operations are refused on the main thread
+                // while armed; this is the IO thread's work
+                auto *sched = Scheduler::from(hal.scheduler);
+                const bool was_in_io_proc = sched->in_io_proc();
+                sched->set_in_io_proc(true);
+                logger->lockstep_frame_io();
+                sched->set_in_io_proc(was_in_io_proc);
+            } else {
+                logger->lockstep_frame_io_stop();
+            }
+        }
+#endif
+        uint16_t out_len = 0;
+        if (_lockstep.engaged() && _lockstep.inband_peer() && _lockstep.ticked_this_frame()) {
+            out_len = static_cast<HALSITL::UARTDriver *>(hal.serial(0))->lockstep_take_tx(
+                _lockstep_serial0_out, sizeof(_lockstep_serial0_out));
+        }
+        _lockstep.send_ack(_sitl->state.timestamp_us, _lockstep_serial0_out, out_len);
     }
 }
 

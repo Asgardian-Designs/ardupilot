@@ -77,6 +77,10 @@ public:
 
     bool run_in_maintenance_mode() const { return _maintenance; }
 
+    // a peripheral is never driven in lock-step by the autotest
+    bool lockstep_engaged() const { return false; }
+    bool no_vehicle() const { return false; }
+
 private:
 
     void wait_clock(uint64_t wait_time_usec);

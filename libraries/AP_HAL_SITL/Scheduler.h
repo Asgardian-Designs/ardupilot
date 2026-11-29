@@ -42,10 +42,7 @@ public:
     }
     void sitl_end_atomic();
 
-    static void timer_event() {
-        _run_timer_procs();
-        _run_io_procs();
-    }
+    static void timer_event();
 
     uint64_t stopped_clock_usec() const { return _stopped_clock_usec; }
 
@@ -59,6 +56,12 @@ public:
                        uint32_t stack_size, priority_base base, int8_t priority) override;
 
     void set_in_semaphore_take_wait(bool value) { _in_semaphore_take_wait = value; }
+
+    // autotest lock-step: the main thread does the logger's IO at the
+    // end of each frame, and does it as the IO context, as it does the
+    // IO procs
+    bool in_io_proc() const { return _in_io_proc; }
+    void set_in_io_proc(bool value) { _in_io_proc = value; }
     /*
      * semaphore_wait_hack_required - possibly move time input step
      * forward even if we are currently pretending to be the IO or timer
@@ -109,6 +112,7 @@ private:
         const uint8_t *stack_min;
         const char *name;
         pthread_t thread;
+        void *lockstep;  // its LockstepThreads handle, or nullptr
     };
     static struct thread_attr *threads;
     static const uint8_t stackfill = 0xEB;

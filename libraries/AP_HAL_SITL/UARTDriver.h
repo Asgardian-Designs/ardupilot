@@ -173,9 +173,19 @@ protected:
     uint32_t get_total_rx_bytes() const override { return _rx_stats_bytes; }
 #endif
 
+    // Autotest lock-step: put bytes that came with the tick straight into
+    // the read buffer, as if read from the device. Returns how many fit.
+    uint32_t lockstep_inject_rx(const uint8_t *data, uint32_t len);
+    // While set, output stays in the write buffer instead of going to the
+    // device, for lockstep_take_tx() to hand to the tick's ack.
+    void lockstep_set_inband_tx(bool on) { _lockstep_inband_tx = on; }
+    uint32_t lockstep_take_tx(uint8_t *data, uint32_t len);
+
 private:
     void handle_writing_from_writebuffer_to_device(bool ignore_baudlimit=false);
     void handle_reading_from_device_to_readbuffer();
+
+    bool _lockstep_inband_tx = false;
 
     // statistics
     uint32_t _tx_stats_bytes;

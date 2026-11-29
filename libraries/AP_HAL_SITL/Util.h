@@ -78,6 +78,9 @@ public:
     bool get_random_vals(uint8_t* data, size_t size) override;
 
 private:
+    // the ID the host gives this instance (machine-id or hostname)
+    bool host_system_id_unformatted(uint8_t buf[], uint8_t &len);
+
     SITL_State *sitlState;
 
 #ifdef WITH_SITL_TONEALARM

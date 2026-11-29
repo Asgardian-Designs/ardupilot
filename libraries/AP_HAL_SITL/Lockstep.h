@@ -7,10 +7,29 @@
   it sends an ack with the new sim_time. This makes the simulated world
   fully driven by the test driver — wall-clock cannot influence outcomes.
 
-  Protocol (8 bytes each, little-endian, native uint32/uint64):
+  Protocol (little-endian, native uint32/uint64):
     Python -> SITL  : [uint32 magic = 0x57AFE51C][uint32 advance_us]
+                       optionally followed by in-band inputs:
+                       [uint16 rc_count][uint16 serial0_len]
+                       [uint16 rc[16]][uint8 serial0[serial0_len]]
     SITL   -> Python: [uint32 magic = 0x57AFEAC1][uint32 reserved]
                        followed by [uint64 sim_time_us]
+                       and, to a driver that sends in-band ticks,
+                       [uint16 serial0_len][uint16 reserved]
+                       [uint8 serial0[serial0_len]]
+
+  In-band output: to such a driver SITL sends SERIAL0's output inside the
+  ack instead of on the TCP link (same reason, the other way round), so
+  everything the vehicle wrote up to the end of a frame reaches the
+  driver with that frame's ack.
+
+  In-band inputs: the driver's RC channel values (rc_count of the 16
+  slots valid, 0 = none) and the MAVLink bytes it would otherwise have
+  written to SERIAL0's TCP link. Sent separately, those inputs and the
+  tick are not always delivered in the order they were sent, so the
+  frame an input landed on depended on the host; carried in the tick,
+  it lands on this frame. SITL hands the RC values to the UDP RC backend
+  in place of its socket, and puts the bytes in SERIAL0's read buffer.
 
   Boot handshake (frame-0 determinism):
     When SIM_LOCKSTEP is set and SIM_LOCKSTEP_REBOOTED is NOT (i.e. this
@@ -93,13 +112,47 @@ public:
     // must NOT be acked, otherwise Python and SITL go 1-ahead on the
     // tick/ack ratio and Python's socket buffer grows monotonically
     // with stale acks.
-    void send_ack(uint64_t sim_time_us);
+    // serial0/serial0_len: SERIAL0 output to carry in the ack (see
+    // inband_peer()); at most MAX_ACK_SERIAL0 bytes.
+    void send_ack(uint64_t sim_time_us, const uint8_t *serial0, uint16_t serial0_len);
+    static constexpr uint16_t MAX_ACK_SERIAL0 = 60000;
+
+    // True once the driver has sent an in-band tick: it then takes
+    // SERIAL0 output in the acks rather than on the TCP link.
+    bool inband_peer(void) const { return _inband_peer; }
+
+    // True when the latest per_frame_pump() returned on a TICK.
+    bool ticked_this_frame(void) const { return _ticked_this_frame; }
+
+    // In-band inputs of the latest TICK (see the protocol above). Valid
+    // until the next per_frame_pump().
+    uint8_t rc_count(void) const { return _rc_count; }
+    const uint16_t *rc_values(void) const { return _rc; }
+    const uint8_t *serial0_bytes(uint16_t &len) const {
+        len = _serial0_len;
+        return &_rxbuf[TICK_INBAND_HEADER_LEN];
+    }
 
 private:
     bool _enabled = false;
     bool _engaged = false;
     bool _just_engaged = false;
     bool _ticked_this_frame = false;
+
+    // a TICK with in-band inputs: 8-byte header, rc_count, serial0_len,
+    // rc[16], then the SERIAL0 bytes
+    static constexpr uint16_t TICK_INBAND_HEADER_LEN = 8 + 2 + 2 + 16 * 2;
+    uint8_t _rxbuf[65536];
+    uint16_t _rc[16];
+    uint8_t _rc_count = 0;
+    bool _inband_peer = false;
+    uint8_t _ackbuf[20 + MAX_ACK_SERIAL0];
+    uint16_t _serial0_len = 0;
+
+    // Receive one packet into _rxbuf, waiting up to timeout_ms. Returns
+    // false on a timeout, a short or malformed packet. A TICK's in-band
+    // inputs are parsed into _rc/_rc_count/_serial0_len.
+    bool receive_packet(uint32_t timeout_ms, uint32_t &magic, uint32_t &advance_us);
     SocketAPM_native _sock { true /*datagram*/ };
     uint8_t _instance = 0;
     bool _have_peer = false;

@@ -24,6 +24,10 @@ protected:
     // keep track the recursion level to ensure we only disown the
     // semaphore once we're done with it
     uint8_t take_count;
+
+    // changes each time the semaphore is released, for threads under
+    // lock-step waiting to take it
+    volatile uint32_t _generation;
 };
 
 
@@ -41,4 +45,6 @@ private:
     HALSITL::Semaphore mtx;
     pthread_cond_t cond;
     bool pending;
+    // changes each time it is signalled, for threads under lock-step
+    volatile uint32_t _generation;
 };

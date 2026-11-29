@@ -55,6 +55,17 @@ public:
     
     uint8_t get_instance() const { return _instance; }
 
+    // True in a program that simulates no vehicle (Replay, the
+    // examples): no autotest driver ticks it, and under lock-step its
+    // threads take their turns as its main thread moves the clock
+    bool no_vehicle() const { return _no_vehicle; }
+
+    // True while the autotest lock-step protocol drives frame
+    // advancement: SITL must then do its serial and other I/O only
+    // inside a frame, before the frame's ack, so that what it reads and
+    // writes cannot depend on how the host schedules Python against it.
+    bool lockstep_engaged() const { return _lockstep.enabled() && _lockstep.engaged(); }
+
 private:
     void _parse_command_line(int argc, char * const argv[]);
     void _usage(void);
@@ -100,6 +111,8 @@ private:
     uint16_t _irlock_port;
 
     bool _use_fg_view;
+
+    bool _no_vehicle;
 
     bool _use_dds_sim_time = false;
     
@@ -177,6 +190,14 @@ private:
     // which case _fdm_input_local() blocks each frame until the test
     // driver issues a tick.
     Lockstep _lockstep;
+    // SERIAL0 bytes that came with ticks but have not fitted in SERIAL0's
+    // read buffer yet; fed in on later frames, in order
+    uint8_t _lockstep_serial0_pending[65536];
+    uint32_t _lockstep_serial0_pending_len = 0;
+    bool _lockstep_serial0_overflow_warned = false;
+    // SERIAL0 output for the current frame's ack
+    uint8_t _lockstep_serial0_out[Lockstep::MAX_ACK_SERIAL0];
+    void lockstep_apply_inband_inputs(void);
 };
 
 #endif // defined(HAL_BUILD_AP_PERIPH)

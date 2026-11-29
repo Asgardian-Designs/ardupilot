@@ -3,6 +3,7 @@
 #include "AP_HAL_SITL.h"
 #include <AP_HAL_SITL/I2CDevice.h>
 #include "Scheduler.h"
+#include "LockstepThreads.h"
 #include "UARTDriver.h"
 #include <sys/time.h>
 #include <fenv.h>
@@ -128,12 +129,19 @@ bool Scheduler::semaphore_wait_hack_required() const
 
 void Scheduler::delay_microseconds(uint16_t usec)
 {
-    if (_sitlState->_sitl == nullptr) {
-        // this allows examples to run
-        hal.scheduler->stop_clock(AP_HAL::micros64()+usec);
+    uint64_t start = AP_HAL::micros64();
+    if (LockstepThreads::active()) {
+        // a thread under lock-step waits for its turn once the clock
+        // reaches its wake time, not in wall-clock sleeps; nor does it
+        // move the clock itself where nothing is simulated
+        LockstepThreads::wait_until(start + usec);
         return;
     }
-    uint64_t start = AP_HAL::micros64();
+    if (_sitlState->_sitl == nullptr) {
+        // this allows examples to run
+        hal.scheduler->stop_clock(start+usec);
+        return;
+    }
     do {
         uint64_t dtime = AP_HAL::micros64() - start;
         if (dtime >= usec) {
@@ -262,6 +270,18 @@ void Scheduler::_run_timer_procs()
     _in_timer_proc = false;
 }
 
+void Scheduler::timer_event()
+{
+    _run_timer_procs();
+    // Under lock-step the I/O procs run once a frame, before its ack (see
+    // stop_clock). This comes after it, when the autotest driver is running
+    // too: whether serial I/O here found the bytes the driver sends next
+    // was up to the host.
+    if (!from(hal.scheduler)->_sitlState->lockstep_engaged()) {
+        _run_io_procs();
+    }
+}
+
 void Scheduler::_run_io_procs()
 {
     if (_in_io_proc) {
@@ -301,7 +321,19 @@ void Scheduler::_run_io_procs()
 void Scheduler::stop_clock(uint64_t time_usec)
 {
     _stopped_clock_usec = time_usec;
-    if (_sitlState->_sitl != nullptr && time_usec - _last_io_run > 10000) {
+    // A program that simulates no vehicle (Replay, the examples) has no
+    // driver to end its frames: under lock-step its threads take their
+    // turns each time its main thread moves the clock, so they run at
+    // fixed times, in a fixed order, and never alongside it
+    if (_sitlState->no_vehicle() && LockstepThreads::enabled() &&
+        in_main_thread() && !LockstepThreads::in_run_due()) {
+        LockstepThreads::run_due(time_usec);
+    }
+    // Under lock-step, run the I/O procs on every frame here, before the
+    // frame's ack, instead of after each main loop (see HAL_SITL::run):
+    // only then is serial I/O ordered against the autotest driver.
+    if (_sitlState->_sitl != nullptr &&
+        (time_usec - _last_io_run > 10000 || _sitlState->lockstep_engaged())) {
         _last_io_run = time_usec;
         _run_io_procs();
     }
@@ -314,8 +346,10 @@ void *Scheduler::thread_create_trampoline(void *ctx)
 {
     struct thread_attr *a = (struct thread_attr *)ctx;
     a->thread = pthread_self();
+    LockstepThreads::thread_start(a->lockstep);
     a->f[0]();
-    
+    LockstepThreads::thread_exit();
+
     WITH_SEMAPHORE(_thread_sem);
     if (threads == a) {
         threads = a->next;
@@ -381,7 +415,11 @@ bool Scheduler::thread_create(AP_HAL::MemberProc proc, const char *name, uint32_
         AP_HAL::panic("Failed to set stack of size %u for thread %s", alloc_stack, name);
     }
 #endif
+    // registered before it exists, so whether it runs at the next frame
+    // end under lock-step does not depend on when the host starts it
+    a->lockstep = LockstepThreads::register_thread(name);
     if (pthread_create(&thread, &a->attr, thread_create_trampoline, a) != 0) {
+        LockstepThreads::abandon(a->lockstep);
         goto failed;
     }
 

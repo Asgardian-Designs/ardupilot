@@ -1,5 +1,7 @@
 #include "Util.h"
+#include <stdlib.h>
 #include <sys/time.h>
+#include <SITL/SITL.h>
 #include <AP_Param/AP_Param.h>
 #include "RCOutput.h"
 #include <sys/types.h>
@@ -15,6 +17,11 @@ HALSITL::ToneAlarm_SF HALSITL::Util::_toneAlarm;
 
 uint64_t HALSITL::Util::get_hw_rtc() const
 {
+    if (getenv("SIM_DETERMINISTIC") != nullptr && AP::sitl() != nullptr) {
+        // reproducible runs: the simulated start time plus sim time, the
+        // same clock the simulated GPS reports
+        return uint64_t(AP::sitl()->start_time_UTC) * 1000000ULL + AP_HAL::micros64();
+    }
 #ifndef CLOCK_REALTIME
     struct timeval ts;
     gettimeofday(&ts, nullptr);
@@ -30,8 +37,45 @@ uint64_t HALSITL::Util::get_hw_rtc() const
 
 /*
   get a (hopefully unique) machine ID
+
+  Under autotest lock-step the ID is part of what the vehicle logs and
+  sends, so it must not depend on the host or on the instance a test runs
+  as: it is "sitl-lockstep-N", N counting this instance from the test's
+  first vehicle. The host's own ID is printed once as host state.
+
+  AP_Periph keeps the host's ID: it runs outside the lock-step tick, and
+  its ID is its DroneCAN unique ID, which must differ between the
+  peripherals of one test.
  */
 bool HALSITL::Util::get_system_id_unformatted(uint8_t buf[], uint8_t &len)
+{
+#if defined(HAL_BUILD_AP_PERIPH)
+    return host_system_id_unformatted(buf, len);
+#else
+    if (getenv("SIM_LOCKSTEP") == nullptr) {
+        return host_system_id_unformatted(buf, len);
+    }
+    const int instance = sitlState->get_instance();
+    static bool reported;
+    if (!reported) {
+        reported = true;
+        uint8_t host_id[50] {};
+        uint8_t host_len = 40;
+        if (host_system_id_unformatted(host_id, host_len)) {
+            host_id[MIN(host_len, uint8_t(sizeof(host_id)-1))] = 0;
+            ::printf("HOST: system_id=%s instance=%d\n", (const char *)host_id, instance);
+        }
+    }
+    const char *base = getenv("SIM_LOCKSTEP_INSTANCE");
+    const int first = base != nullptr ? atoi(base) : instance;
+    char *cbuf = (char *)buf;
+    snprintf(cbuf, len, "sitl-lockstep-%d", instance - first);
+    len = strnlen(cbuf, len);
+    return true;
+#endif  // HAL_BUILD_AP_PERIPH
+}
+
+bool HALSITL::Util::host_system_id_unformatted(uint8_t buf[], uint8_t &len)
 {
     char *cbuf = (char *)buf;
 
