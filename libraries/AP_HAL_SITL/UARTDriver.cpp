@@ -48,6 +48,7 @@
 #include "UARTDriver.h"
 #include "SITL_State.h"
 #include "SITL_Multicast.h"
+#include "MCastGroup.h"
 #if HAL_GCS_ENABLED
 #include <AP_HAL/utility/packetise.h>
 #endif
@@ -163,7 +164,9 @@ void UARTDriver::_begin(uint32_t baud, uint16_t rxSpace, uint16_t txSpace)
             }
         } else if (strcmp(devtype, "mcast") == 0) {
             // udp multicast connection
-            const char *ip = args1 && *args1?args1:mcast_ip_default;
+            char default_ip[20];
+            HALSITL::mcast_group(mcast_ip_default, default_ip, sizeof(default_ip));
+            const char *ip = args1 && *args1?args1:default_ip;
             uint16_t port = args2?atoi(args2):mcast_port_default;
             if (!_connected) {
                 ::printf("UDP multicast connection %s:%u\n", ip, port);

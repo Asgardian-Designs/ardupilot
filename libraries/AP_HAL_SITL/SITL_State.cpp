@@ -32,6 +32,7 @@
 #include <AP_HAL/SIMState.h>
 #include <AP_Logger/AP_Logger.h>
 #include "LockstepThreads.h"
+#include "MCastGroup.h"
 
 extern const AP_HAL::HAL& hal;
 
@@ -643,7 +644,9 @@ void SITL_State::multicast_state_open(void)
 #endif
     mc_dest.sin_family = AF_INET;
     mc_dest.sin_port = htons(sitl_multicast_state_port(SITL_MCAST_PORT));
-    mc_dest.sin_addr.s_addr = inet_addr(SITL_MCAST_IP);
+    char group[20];
+    HALSITL::mcast_group(SITL_MCAST_IP, group, sizeof(group));
+    mc_dest.sin_addr.s_addr = inet_addr(group);
 
     ::printf("multicast initialised\n");
 }

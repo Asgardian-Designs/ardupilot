@@ -17,6 +17,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <AP_Math/crc.h>
+#include "MCastGroup.h"
 
 #define MCAST_ADDRESS_BASE "239.65.82.0"
 #define MCAST_PORT 57732U
@@ -38,9 +39,11 @@ struct PACKED mcast_pkt {
 bool CAN_Multicast::init(uint8_t instance)
 {
     // setup incoming multicast socket
-    char address[] = MCAST_ADDRESS_BASE;
+    char base[] = MCAST_ADDRESS_BASE;
 
-    address[strlen(address)-1] = '0' + instance;
+    base[strlen(base)-1] = '0' + instance;
+    char address[20];
+    HALSITL::mcast_group(base, address, sizeof(address));
     sock.set_multicast_interface_address(sitl_multicast_interface_address());
     return sock.connect(address, sitl_can_multicast_port(MCAST_PORT));
 }
