@@ -59,12 +59,11 @@ Aircraft::Aircraft(const char *frame_str)
     if (getenv("SIM_DETERMINISTIC") != nullptr) {
         use_time_sync = false;
     }
-    // SIM_LOCKSTEP overrides SIM_DETERMINISTIC's pacing disable: when the
-    // tick socket is not engaged (boot, reboot windows) SITL free-runs,
-    // and it must stay wall-paced at --speedup then. An unpaced free-run
-    // floods the GCS link orders of magnitude faster than the test
-    // framework can parse, breaking reboot bookkeeping (STAT_RESET
-    // fetches) with buried replies and stalled TCP backlogs.
+    // SIM_LOCKSTEP keeps the frame-time sync that SIM_DETERMINISTIC
+    // turns off, for the achieved rate SITL reports as host state. It
+    // does not sleep to hold --speedup under lock-step, engaged or not
+    // (sync_frame_time): the driver's ticks set the pace, and SITL runs
+    // free only through its own execv reboot.
     if (getenv("SIM_LOCKSTEP") != nullptr) {
         use_time_sync = true;
     }
@@ -333,6 +332,12 @@ void Aircraft::sync_frame_time(void)
         // don't let a large negative debt build up
         sleep_debt_us = -1.0e5;
     }
+    // under autotest lock-step the driver's ticks set the pace, so
+    // sleeping to hold the speedup only wastes wall time
+    static const bool lockstep = getenv("SIM_LOCKSTEP") != nullptr;
+    if (lockstep) {
+        sleep_debt_us = 0;
+    }
     if (sleep_debt_us > min_sleep_time) {
         // sleep if we have built up a debt of min_sleep_tim
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
@@ -547,6 +552,18 @@ void Aircraft::fill_fdm(struct sitl_fdm &fdm)
 // @Field: UFC: Number of times simulation paused for serial0 output
         Vector3d pos = get_position_relhome();
         Vector3f vel = get_velocity_ef();
+        // under autotest lock-step the achieved speedup is the host's
+        // speed, not the sim's: log 0, and report it as host state
+        static const bool lockstep = getenv("SIM_LOCKSTEP") != nullptr;
+        const float achieved_speedup = achieved_rate_hz/rate_hz;
+        if (lockstep) {
+            static uint32_t last_host_report_ms;
+            const uint32_t now_ms = AP_HAL::millis();
+            if (now_ms - last_host_report_ms >= 60000) {
+                last_host_report_ms = now_ms;
+                ::printf("HOST: achieved_speedup=%.2f sim_ms=%u\n", achieved_speedup, (unsigned)now_ms);
+            }
+        }
         AP::logger().WriteStreaming(
             "SIM2",
             "TimeUS,PN,PE,PD,VN,VE,VD,As,ASpdU,UFC",
@@ -555,7 +572,7 @@ void Aircraft::fill_fdm(struct sitl_fdm &fdm)
             pos.x, pos.y, pos.z,
             vel.x, vel.y, vel.z,
             airspeed_pitot,
-            achieved_rate_hz/rate_hz,
+            lockstep ? 0.0f : achieved_speedup,
             full_count
         );
     }
