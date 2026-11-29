@@ -135,6 +135,19 @@ void AP_RCProtocol_UDP::read_all_socket_input(void)
 
     ssize_t receive_size = 1;  // lies!
     uint16_t count = 0;
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    // Autotest lock-step: the values came with the tick, so the frame
+    // they land on does not depend on how the socket was delivered.
+    // Discard whatever is on the socket and use them.
+    const auto lockstep_sim = AP::sitl();
+    if (lockstep_sim != nullptr && lockstep_sim->lockstep_rc_count > 0) {
+        while (rc_in.recv(&pwm_pkt, sizeof(pwm_pkt), 0) > 0) {
+        }
+        memcpy(pwm_pkt.pwm, lockstep_sim->lockstep_rc, sizeof(pwm_pkt.pwm));
+        pwm_pkt_num_channels = MIN(lockstep_sim->lockstep_rc_count, 16U);
+        receive_size = 0;
+    }
+#endif
     while (receive_size > 0) {
         receive_size = rc_in.recv(&pwm_pkt, sizeof(pwm_pkt), 0);
 
