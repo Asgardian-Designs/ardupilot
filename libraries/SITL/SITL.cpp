@@ -636,6 +636,14 @@ const AP_Param::GroupInfo SIM::var_info3[] = {
     // @User: Advanced
     AP_GROUPINFO("UART_LOSS", 42, SIM,  uart_byte_loss_pct, 0),
 
+    // @Param: LOG_WRATE
+    // @DisplayName: Simulated log storage write rate
+    // @Description: Under autotest lock-step, the rate at which the logger's file backend writes its buffer to storage, as an SD card would; the buffer keeps LOG_FILE_BUFSIZE and fills when logging outpaces this rate. 0 writes the buffer out in full every frame. Without lock-step the logger's IO thread writes as fast as the host allows and this parameter is not used.
+    // @Units: KiB/s
+    // @Range: 0 65535
+    // @User: Advanced
+    AP_GROUPINFO("LOG_WRATE", 58, SIM,  log_write_rate_kibs, 1024),
+
     // @Group: ARSPD_
     // @Path: ./SITL_Airspeed.cpp
     AP_SUBGROUPINFO(airspeed[0], "ARSPD_", 50, SIM, AirspeedParm),
