@@ -2229,6 +2229,179 @@ class ASANFailedResult(Result):
         return "ASAN error detected"
 
 
+class SITLCalibrationDriver(object):
+    '''Turns the simulated vehicle in SITL's "calibration" physics model
+    (-M calibration) as Tools/mavproxy_modules/sitl_calibration.py does
+    from MAVProxy, without MAVProxy. The model reads servo outputs 5-8 as
+    its commands: servo 5 picks the mode (below 1100 stop, 1100-1199 hold
+    the attitude servos 6-8 give, 1300 and up spin about the axis servos
+    6-8 give), set here with MAV_CMD_DO_SET_SERVO. The compass
+    calibration sequence is MAVProxy's (an attitude, then turns about
+    three axes, the next yaw when progress stalls), timed in sim time with
+    seeded noise, so a lock-step run turns the vehicle the same way every
+    time.'''
+
+    yaw_increment = math.radians(45)
+    yaw_noise_range = math.radians(5)
+    rotation_angspeed = math.pi / 4
+    rotation_angspeed_noise = math.radians(2)
+    rotation_axes = ((1, 0, 0), (0, 1, 0), (1, 1, 0))
+    full_turn_time = 2 * math.pi / rotation_angspeed
+    max_full_turns = 3
+
+    def __init__(self, suite, seed=0):
+        self.suite = suite
+        self.random = random.Random(seed)
+        self.magcal = False
+        self.reset()
+        suite.install_message_hook(self.hook)
+
+    def close(self):
+        self.stop()
+        self.suite.remove_message_hook(self.hook)
+
+    def reset(self):
+        self.desired_quaternion = None
+        self.state = 'idle'
+        self.attitude_callback = None
+        self.close_count = 0
+        self.yaw = 0
+        self.rotation_start_time = 0
+        self.last_progress = {}
+        self.rotation_axis_idx = 0
+
+    def now(self):
+        '''sim time from the latest SYSTEM_TIME, read without stepping'''
+        m = self.suite.mav.messages.get('SYSTEM_TIME')
+        return m.time_boot_ms * 1.0e-3 if m is not None else 0.0
+
+    def servo(self, channel, pwm):
+        # sent without waiting for its ACK, as MAVProxy's "servo set" is:
+        # this is called from a message hook
+        self.suite.mav.mav.command_long_send(
+            self.suite.sysid_thismav(), 1,
+            mavutil.mavlink.MAV_CMD_DO_SET_SERVO, 0,
+            channel, pwm, 0, 0, 0, 0, 0)
+
+    @staticmethod
+    def normalize_attitude_angle(angle):
+        if angle < 0:
+            angle = 2 * math.pi + angle % (-2 * math.pi)
+        angle %= 2 * math.pi
+        if angle > math.pi:
+            return angle % -math.pi
+        return angle
+
+    def stop(self):
+        '''stop turning (MAVProxy's sitl_stop)'''
+        self.reset()
+        self.magcal = False
+        self.servo(5, 1000)
+
+    def set_attitude(self, roll, pitch, yaw, callback=None):
+        '''hold an attitude, in radians (MAVProxy's sitl_attitude)'''
+        roll = self.normalize_attitude_angle(roll)
+        pitch = self.normalize_attitude_angle(pitch)
+        yaw = self.normalize_attitude_angle(yaw)
+        self.desired_quaternion = quaternion.Quaternion((roll, pitch, yaw))
+        self.desired_quaternion.normalize()
+        scale = 500.0 / math.pi
+        self.servo(5, 1150)
+        self.servo(6, 1500 + int(roll * scale))
+        self.servo(7, 1500 + int(pitch * scale))
+        self.servo(8, 1500 + int(yaw * scale))
+        self.state = 'attitude'
+        self.close_count = 0
+        if callback:
+            self.attitude_callback = callback
+
+    def angvel(self, x, y, z, theta):
+        '''spin about axis (x, y, z) at theta rad/s'''
+        m = max(abs(x), abs(y), abs(z))
+        if not m:
+            x_pwm = y_pwm = z_pwm = 1500
+        else:
+            x_pwm = 1500 + round((x / m) * 500)
+            y_pwm = 1500 + round((y / m) * 500)
+            z_pwm = 1500 + round((z / m) * 500)
+        theta = min(max(theta, 0), 2 * math.pi)
+        self.servo(5, 1300 + round((theta / (2 * math.pi)) * 700))
+        self.servo(6, x_pwm)
+        self.servo(7, y_pwm)
+        self.servo(8, z_pwm)
+        self.state = 'angvel'
+
+    def start_magcal(self):
+        '''turn the vehicle for a compass calibration (MAVProxy's
+        sitl_magcal) until every compass reports'''
+        self.stop()
+        self.magcal = True
+        self.set_attitude(0, 0, 0, callback=self.next_rot_att_callback)
+
+    def next_rot_att_callback(self):
+        x, y, z = self.rotation_axes[self.rotation_axis_idx]
+        angspeed = self.rotation_angspeed + self.random.uniform(-1, 1) * self.rotation_angspeed_noise
+        self.angvel(x, y, z, angspeed)
+        self.rotation_start_time = self.now()
+
+    def next_rotation(self):
+        self.rotation_axis_idx = (self.rotation_axis_idx + 1) % len(self.rotation_axes)
+        if self.rotation_axis_idx == 0:
+            yaw_inc = self.yaw_increment + self.random.uniform(-1, 1) * self.yaw_noise_range
+            self.yaw = (self.yaw + yaw_inc) % (2 * math.pi)
+        self.rotation_start_time = 0
+        self.last_progress = {}
+        self.set_attitude(0, 0, self.yaw, callback=self.next_rot_att_callback)
+
+    def hook(self, mav, m):
+        t = m.get_type()
+        if t == 'SIMSTATE' and self.state == 'attitude':
+            q = quaternion.Quaternion((m.roll, m.pitch, m.yaw))
+            q.normalize()
+            d1 = abs(self.desired_quaternion.q - q.q)
+            d2 = abs(self.desired_quaternion.q + q.q)
+            if (d1 <= 1e-2).all() or (d2 <= 1e-2).all():
+                self.close_count += 1
+            else:
+                self.close_count = 0
+            if self.close_count == 5:
+                self.state = 'idle'
+                if callable(self.attitude_callback):
+                    callback = self.attitude_callback
+                    self.attitude_callback = None
+                    callback()
+            return
+        if not self.magcal:
+            return
+        if t == 'MAG_CAL_REPORT':
+            if m.compass_id in self.last_progress:
+                self.last_progress[m.compass_id] = None
+            if len(self.last_progress) and all(p is None for p in self.last_progress.values()):
+                self.stop()
+            return
+        if t != 'MAG_CAL_PROGRESS' or not self.rotation_start_time:
+            return
+        now = self.now()
+        if m.compass_id not in self.last_progress:
+            self.last_progress[m.compass_id] = (m.completion_pct, now, False)
+            return
+        last = self.last_progress[m.compass_id]
+        if last is None:
+            raise NotAchievedException("Received progress message for completed compass")
+        if now - self.rotation_start_time > self.max_full_turns * self.full_turn_time:
+            self.next_rotation()
+            return
+        (last_pct, last_time, _) = last
+        if m.completion_pct == last_pct:
+            if now - last_time > self.full_turn_time / 2:
+                self.last_progress[m.compass_id] = (last_pct, last_time, True)
+        else:
+            self.last_progress[m.compass_id] = (m.completion_pct, now, False)
+        # next rotation when no compass still calibrating is progressing
+        if not any(p is not None and not p[2] for p in self.last_progress.values()):
+            self.next_rotation()
+
+
 class TestSuite(abc.ABC):
     """Base abstract class.
     It implements the common function for all vehicle types.
@@ -12370,9 +12543,9 @@ Also, ignores heartbeats not from our target system'''
         timeout /= 8
         timeout *= self.speedup_for_timeouts
 
-        def reset_pos_and_start_magcal(mavproxy, tmask):
-            mavproxy.send("sitl_stop\n")
-            mavproxy.send("sitl_attitude 0 0 0\n")
+        def reset_pos_and_start_magcal(cal, tmask):
+            cal.stop()
+            cal.set_attitude(0, 0, 0)
             self.get_sim_time()
             self.run_cmd(
                 mavutil.mavlink.MAV_CMD_DO_START_MAG_CAL,
@@ -12383,9 +12556,9 @@ Also, ignores heartbeats not from our target system'''
                 want_result=mavutil.mavlink.MAV_RESULT_ACCEPTED,
                 timeout=20,
             )
-            mavproxy.send("sitl_magcal\n")
+            cal.start_magcal()
 
-        def do_prep_mag_cal_test(mavproxy, params):
+        def do_prep_mag_cal_test(cal, params):
             self.progress("Preparing the vehicle for magcal")
             MAG_OFS = 100
             MAG_DIA = 1.0
@@ -12416,14 +12589,13 @@ Also, ignores heartbeats not from our target system'''
             self.progress("Setting calibration mode")
             self.wait_heartbeat()
             self.customise_SITL_commandline(["-M", "calibration"])
-            self.mavproxy_load_module(mavproxy, "sitl_calibration")
-            self.mavproxy_load_module(mavproxy, "calibration")
-            self.mavproxy_load_module(mavproxy, "relay")
             self.wait_statustext("is using GPS", timeout=60)
-            mavproxy.send("accelcalsimple\n")
-            mavproxy.expect("Calibrated")
-            # disable it to not interfert with calibration acceptation
-            self.mavproxy_unload_module(mavproxy, "calibration")
+            # simple accelerometer calibration (MAVProxy's accelcalsimple)
+            self.run_cmd(
+                mavutil.mavlink.MAV_CMD_PREFLIGHT_CALIBRATION,
+                p5=4,
+                timeout=20,
+            )
             if self.is_copter():
                 # set frame class to pass arming check on copter
                 self.set_parameter("FRAME_CLASS", 1)
@@ -12456,10 +12628,10 @@ Also, ignores heartbeats not from our target system'''
             self.set_parameter("ARMING_SKIPCHK", ~(1 << 2))
 
         #################################################
-        def do_test_mag_cal(mavproxy, params, compass_tnumber):
+        def do_test_mag_cal(cal, params, compass_tnumber):
             self.start_subtest("Try magcal and make it stop around 30%")
             self.progress("Compass mask is %s" % "{0:b}".format(target_mask))
-            reset_pos_and_start_magcal(mavproxy, target_mask)
+            reset_pos_and_start_magcal(cal, target_mask)
             tstart = self.get_sim_time()
             reached_pct = [0] * compass_tnumber
             tstop = None
@@ -12517,7 +12689,7 @@ Also, ignores heartbeats not from our target system'''
             self.progress("Compass mask is %s" % "{0:b}".format(target_mask))
             old_cal_fit = self.get_parameter("COMPASS_CAL_FIT")
             self.set_parameter("COMPASS_CAL_FIT", 0.001, add_to_context=False)
-            reset_pos_and_start_magcal(mavproxy, target_mask)
+            reset_pos_and_start_magcal(cal, target_mask)
             tstart = self.get_sim_time()
             reached_pct = [0] * compass_tnumber
             report_get = [0] * compass_tnumber
@@ -12569,7 +12741,7 @@ Also, ignores heartbeats not from our target system'''
                 }, add_to_context=False)
 
                 try:
-                    reset_pos_and_start_magcal(mavproxy, target_mask)
+                    reset_pos_and_start_magcal(cal, target_mask)
                     report_status = [None] * compass_tnumber
                     tstart = self.get_sim_time()
                     while True:
@@ -12630,7 +12802,7 @@ Also, ignores heartbeats not from our target system'''
             #################################################
             self.start_subtest("Try magcal and wait success")
             self.progress("Compass mask is %s" % "{0:b}".format(target_mask))
-            reset_pos_and_start_magcal(mavproxy, target_mask)
+            reset_pos_and_start_magcal(cal, target_mask)
             progress_count = [0] * compass_tnumber
             reached_pct = [0] * compass_tnumber
             report_get = [0] * compass_tnumber
@@ -12668,8 +12840,8 @@ Also, ignores heartbeats not from our target system'''
                     if new_pct != reached_pct[cid]:
                         reached_pct[cid] = new_pct
                         self.progress("Calibration progress compass ID %d: %s%%" % (cid, str(reached_pct[cid])))
-            mavproxy.send("sitl_stop\n")
-            mavproxy.send("sitl_attitude 0 0 0\n")
+            cal.stop()
+            cal.set_attitude(0, 0, 0)
             self.progress("Checking that value aren't changed without acceptation")
             self.check_zero_mag_parameters(params)
             self.check_zeros_mag_orient()
@@ -12711,12 +12883,11 @@ Also, ignores heartbeats not from our target system'''
                 timeout=20,
             )
             self.disarm_vehicle()
-            self.mavproxy_unload_module(mavproxy, "relay")
-            self.mavproxy_unload_module(mavproxy, "sitl_calibration")
 
         ex = None
 
-        mavproxy = self.start_mavproxy()
+        # turns the simulated vehicle through the calibration poses
+        cal = SITLCalibrationDriver(self)
         try:
             self.set_parameter("AHRS_EKF_TYPE", 10)
             self.set_parameter("SIM_GND_BEHAV", 0)
@@ -12732,19 +12903,16 @@ Also, ignores heartbeats not from our target system'''
                 else:
                     target_mask |= (1 << run)
                     ntest_compass = run + 1
-                do_prep_mag_cal_test(mavproxy, curr_params)
-                do_test_mag_cal(mavproxy, curr_params, ntest_compass)
+                do_prep_mag_cal_test(cal, curr_params)
+                do_test_mag_cal(cal, curr_params, ntest_compass)
 
         except Exception as e:  # noqa: BLE001
             self.progress("Caught exception: %s" %
                           self.get_exception_stacktrace(e))
             ex = e
-            self.mavproxy_unload_module(mavproxy, "relay")
-            self.mavproxy_unload_module(mavproxy, "sitl_calibration")
+        cal.close()
         if ex is not None:
             raise ex
-
-        self.stop_mavproxy(mavproxy)
 
         # need to reboot SITL after moving away from EKF type 10; we
         # can end up with home set but origin not and that will lead
@@ -16332,8 +16500,15 @@ switch value'''
         self.set_parameter("BTN_PIN%u" % btn, pin, verbose=True)
         m = self.assert_not_receive_message('BUTTON_CHANGE')
         mask = 1 << pin
+        # The vehicle sends the first BUTTON_CHANGE at its next 5 Hz update
+        # after the 50 ms debounce, while set_parameter can still be waiting
+        # for its PARAM_VALUE, and that wait drops other messages: collect
+        # BUTTON_CHANGE from before the change (in this test's context: a
+        # context_pop here would also restore SIM_PIN_MASK)
+        self.context_collect('BUTTON_CHANGE')
         self.set_parameter("SIM_PIN_MASK", mask)
-        m = self.assert_receive_message('BUTTON_CHANGE', verbose=True)
+        m = self.assert_receive_message('BUTTON_CHANGE', check_context=True, verbose=True)
+        self.context_stop_collecting('BUTTON_CHANGE')
         if not (m.state & mask):
             raise NotAchievedException("Bit not set in mask (got=%u want=%u)" % (m.state, mask))
         m2 = self.assert_receive_message('BUTTON_CHANGE', timeout=10)

@@ -10964,6 +10964,16 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.customise_SITL_commandline([
             "--gimbal" # connects on port 5762
         ])
+        # The gimbal is alive once the vehicle sends its attitude status:
+        # the simulated Solo gimbal reports only from 10 s after boot,
+        # then the vehicle fetches its parameters and aligns the gimbal's
+        # EKF. That start-up is not counted against the reply limit in
+        # mount_test_body; 60 s only guards against a gimbal that never
+        # comes up
+        tstart = self.get_sim_time()
+        self.assert_receive_message('GIMBAL_DEVICE_ATTITUDE_STATUS', timeout=60)
+        self.progress("Solo gimbal alive %.1f s (sim) after boot" %
+                      (self.get_sim_time_cached() - tstart))
         self.mount_test_body(
             pitch_rc_neutral=1818,
             do_rate_tests=False,  # solo can't do rate control (yet?)
@@ -29024,12 +29034,9 @@ return update()
 
     def disabled_tests(self):
         return {
-            "GroundEffectCompensation_takeOffExpected": "Flapping",
-            "GroundEffectCompensation_touchDownExpected": "Flapping",
             "FlyMissionTwice": "See https://github.com/ArduPilot/ardupilot/pull/18561",
             "SMART_RTL_EnterLeave": "Causes a panic",
             "SMART_RTL_Repeat": "Currently fails due to issue with loop detection",
-            "RTLStoppingDistanceSpeed": "Currently fails due to vehicle going off-course",
             "ScriptingOSD": "Requires SFML which is not available in CI",
         }
 
@@ -29044,7 +29051,6 @@ return update()
             "PerfInfo": "fetches @SYS/tasks.txt over MAVFTP through MAVProxy",
             "ReadOnlyDefaults": "loads parameters through MAVProxy",
             "RecordThenPlayMission": "saves the mission through MAVProxy",
-            "SITLCompassCalibration": "drives the calibration model through MAVProxy",
             "CANGPSCopterMission": "its CAN peripheral programs run outside the tick",
             "PeriphMultiUARTTunnel": "its AP_Periph runs outside the tick",
         }
