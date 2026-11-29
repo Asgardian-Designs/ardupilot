@@ -9067,8 +9067,10 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         })
         tstart = self.get_sim_time()
         while self.get_sim_time_cached() < tstart + 5:
-            m = self.assert_receive_message('STATUSTEXT')
-            if m is None:
+            try:
+                m = self.assert_receive_message('STATUSTEXT')
+            except NotAchievedException:
+                # nothing was said for a second, which is what we want
                 continue
             if "BANG" in m.text:
                 self.set_rc(9, 1000)
