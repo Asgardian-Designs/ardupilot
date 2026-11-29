@@ -557,6 +557,12 @@ public:
     uint16_t rcin_port;
     const char *rcin_path = nullptr;
 
+    // Autotest lock-step: RC channel values that came with the latest
+    // tick. While lockstep_rc_count is non-zero, the UDP RC backend uses
+    // these in place of its socket.
+    uint16_t lockstep_rc[16] {};
+    uint8_t lockstep_rc_count = 0;
+
     time_t start_time_UTC;
 
     void simstate_send(mavlink_channel_t chan) const;
