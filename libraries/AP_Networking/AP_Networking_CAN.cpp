@@ -13,6 +13,10 @@
 #include <GCS_MAVLink/GCS.h>
 #include <AP_Math/crc.h>
 
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+#include <AP_HAL_SITL/MCastGroup.h>
+#endif
+
 #if CONFIG_HAL_BOARD == HAL_BOARD_CHIBIOS
 #include "hal.h"
 #include <AP_HAL_ChibiOS/hwdef/common/stm32_util.h>
@@ -106,11 +110,18 @@ void AP_Networking_CAN::mcast_server(void)
                 continue;
             }
         }
-        char address[] = MCAST_ADDRESS_BASE;
+        char address[20] = MCAST_ADDRESS_BASE;
         const uint32_t buffer_size = 20; // good for fw upload
         uint8_t callback_id = 0;
 
         address[strlen(address)-1] = '0' + bus;
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+        {
+            char base[20];
+            strncpy(base, address, sizeof(base));
+            HALSITL::mcast_group(base, address, sizeof(address));
+        }
+#endif
         if (!mcast_sockets[bus]->connect(address, MCAST_PORT)) {
             GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "CAN_MCAST[%u]: failed to connect", unsigned(bus));
             goto de_allocate;
