@@ -16,7 +16,7 @@ protected:
     void fill_rdsr(uint8_t *buf, uint8_t len) override;
 
     const char *filename() const override { return "blackbox.bin"; }
-    uint8_t get_num_blocks() const override { return 64; }
+    uint16_t get_num_blocks() const override { return 64; }
     uint16_t get_page_per_block() const override { return 256; }
     uint8_t get_page_per_sector() const override { return 16; }
     uint16_t get_page_size() const override { return 256; }

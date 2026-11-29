@@ -19,7 +19,7 @@ protected:
     virtual void fill_rdid(uint8_t *buf, uint8_t len) = 0;
     virtual void fill_rdsr(uint8_t *buf, uint8_t len) = 0;
     virtual const char *filename() const = 0;
-    virtual uint8_t get_num_blocks() const = 0;
+    virtual uint16_t get_num_blocks() const = 0;
     virtual uint16_t get_page_per_block() const = 0;
     virtual uint8_t get_page_per_sector() const = 0;
     virtual uint16_t get_page_size() const = 0;
@@ -41,7 +41,8 @@ private:
 
     void sector4k_erase(uint32_t addr);
     void block64k_erase(uint32_t addr);
-    void page_erase(uint32_t addr);
+    void erase(uint32_t addr, uint32_t length);
+    void program(uint32_t addr, const uint8_t *data, uint32_t length);
     void bulk_erase();
     uint32_t parse_addr(uint8_t *buffer, uint32_t len);
     void assert_writes_enabled();

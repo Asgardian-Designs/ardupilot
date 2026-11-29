@@ -34,37 +34,58 @@ void JEDEC::open_storage_fd()
 
 void JEDEC::sector4k_erase (uint32_t addr)
 {
-    for (uint8_t i=0; i<get_page_per_sector(); i++) {
-        page_erase(addr + i*get_page_size());
-    }
+    erase(addr, get_page_per_sector()*get_page_size());
 }
 
 void JEDEC::block64k_erase (uint32_t addr)
 {
-    // we have 16 sectors in a block
-    for (uint16_t i=0; i<16; i++) {
-        sector4k_erase(addr + i*get_page_per_sector()*get_page_size());
-    }
+    erase(addr, get_page_per_block()*get_page_size());
 }
 
-void JEDEC::page_erase (uint32_t addr)
+// erase in writes of a 4k sector: with one to a page, a bulk erase of 16 MB
+// holds up the IO thread for long enough in a free-running simulation that
+// the logger takes it for dead
+void JEDEC::erase(uint32_t addr, uint32_t length)
 {
-    const uint32_t fill_length = get_page_size();
-    uint8_t fill[fill_length];
-    if (addr + fill_length > get_storage_size()) {
+    if (addr + length > get_storage_size()) {
         AP_HAL::panic("trying to write outside memory");
     }
+    uint8_t fill[4096];
     memset(fill, 0xFF, sizeof(fill));
-    const size_t write_ret = pwrite(storage_fd, fill, sizeof(fill), addr);
-    if (write_ret != sizeof(fill)) {
-        printf("Failed page erase");
+    while (length > 0) {
+        const uint32_t n = MIN(length, sizeof(fill));
+        if (pwrite(storage_fd, fill, n, addr) != ssize_t(n)) {
+            AP_HAL::panic("erase at %u: %s", unsigned(addr), strerror(errno));
+        }
+        addr += n;
+        length -= n;
     }
 }
 
 void JEDEC::bulk_erase()
 {
-    for (uint16_t i=0; i<get_num_blocks(); i++) {
-        block64k_erase(i*get_page_per_block()*get_page_size());
+    erase(0, get_storage_size());
+}
+
+// as in the chip, programming only clears bits: what is written over
+// something not erased first is not what is read back
+void JEDEC::program(uint32_t addr, const uint8_t *data, uint32_t length)
+{
+    uint8_t page[256];
+    while (length > 0) {
+        const uint32_t n = MIN(length, sizeof(page));
+        if (pread(storage_fd, page, n, addr) != ssize_t(n)) {
+            AP_HAL::panic("program, read at %u: %s", unsigned(addr), strerror(errno));
+        }
+        for (uint32_t i=0; i<n; i++) {
+            page[i] &= data[i];
+        }
+        if (pwrite(storage_fd, page, n, addr) != ssize_t(n)) {
+            AP_HAL::panic("program at %u: %s", unsigned(addr), strerror(errno));
+        }
+        addr += n;
+        data += n;
+        length -= n;
     }
 }
 
@@ -180,13 +201,7 @@ int JEDEC::rdwr(uint8_t count, SPI::spi_ioc_transfer *&tfrs)
             if (xfr_addr + tfr.len > get_storage_size()) {
                 AP_HAL::panic("trying to write outside memory");
             }
-            if (lseek(storage_fd, xfr_addr, SEEK_SET) == -1) {
-                AP_HAL::panic("lseek(): %s", strerror(errno));
-            }
-            const size_t write_ret = write(storage_fd, tx_buf, tfr.len);
-            if (write_ret != tfr.len) {
-                AP_HAL::panic("write(): %s (%d/%u)", strerror(errno), (signed)write_ret, (unsigned)tfr.len);
-            }
+            program(xfr_addr, tx_buf, tfr.len);
             state = State::WAITING;
             write_enabled = false;
             break;
