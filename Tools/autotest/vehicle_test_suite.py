@@ -13450,6 +13450,12 @@ Also, ignores heartbeats not from our target system'''
             pass
         self.reboot_sitl()
 
+    def dataflash_first_page_log(self):
+        '''the number of the log that the first page of the simulated chip is part of'''
+        with open("blackbox.bin", "rb") as f:
+            # AP_Logger_Block's PageHeader: the page of the log, then the log
+            return struct.unpack("<IH", f.read(6))[1]
+
     def DataFlash(self):
         """Test DataFlash SITL backend"""
         self.context_push()
@@ -13544,95 +13550,78 @@ Also, ignores heartbeats not from our target system'''
         if herrors > header_errors:
             raise NotAchievedException("Error parsing log file %s, %d header errors" % (logname, herrors))
 
-    def assert_current_log_filesizes(self, sizes):
-        file_list = self.download_full_log_list(LOG_ENTRY_sanity_check=False)
-        self.progress(f"List: {file_list}")
-        for file_id, minmax in sizes.items():
-            (minsize, maxsize) = minmax
-            if file_id not in file_list:
-                raise NotAchievedException(f"{file_id} not in downloaded log info")
-            m = file_list[file_id]
-            if m.size < minsize:
-                raise NotAchievedException(f"{file_id} too small; got={m.size} want>{minsize}")
-            if m.size > maxsize:
-                raise NotAchievedException(f"{file_id} too large; got={m.size} want<{maxsize}")
-
     def DataFlashErase(self):
         """Test that erasing the dataflash chip and creating a new log is error free"""
-        # we have to significantly reduce the data going into the
-        # blackbox chip - it is only 4MB in size and we persist
-        # logging for 15 seconds.  That means we can end up rotating
-        # the contents for size way too much.
-        self.set_parameters({
-            "LOG_DISARMED": 0,
-            "LOG_BACKEND_TYPE": 4,
-            "LOG_BITMASK": 14,
-            "SIM_SPEEDUP": 1,  # there's a wallclock-time thread involved!
-        })
-        self.reboot_with_blank_dataflash()
-        self.erase_logs()
+        ex = None
+        self.context_push()
+        try:
+            self.set_parameter("LOG_BACKEND_TYPE", 4)
+            self.reboot_with_blank_dataflash()
+            self.erase_logs()
+            self.set_parameter("LOG_DISARMED", 1)
+            self.delay_sim_time(3, reason="a short log to be written")
+            self.set_parameter("LOG_DISARMED", 0)
+            self.download_log_to(1, "logs/dataflash-log-erase.BIN")
+            # read the downloaded log - it must parse without error
+            self.validate_log_file("logs/dataflash-log-erase.BIN")
+            self.assert_log_dsf_no_drops("logs/dataflash-log-erase.BIN")
 
-        self.set_autodisarm_delay(0)
+            self.start_subtest("Test file wrapping results in a valid file")
+            # with fast and raw IMU logging four flights log more than the
+            # 16 MB chip holds: the last one wraps and overwrites the oldest
+            # log, and only that one
+            self.set_parameter("LOG_FILE_DSRMROT", 1)
+            self.set_parameter("LOG_BITMASK", 131071 | (1 << 18) | (1 << 19))
+            self.wait_ready_to_arm()
+            if self.is_copter() or self.is_plane():
+                self.set_autodisarm_delay(0)
+            for _ in range(3):
+                self.arm_vehicle()
+                self.delay_sim_time(10, reason="a flight's worth of logging")
+                self.disarm_vehicle()
+            m = self.first_log_entry()
+            if m.num_logs != 3:
+                raise NotAchievedException("Expected 3 logs before wrapping, got %u" % m.num_logs)
+            if self.dataflash_first_page_log() != 1:
+                raise NotAchievedException("The chip does not start with the first log")
+            self.download_log_to(2, "logs/dataflash-log-erase-before.BIN")
 
-        self.progress("Creating a very short log")
-        self.wait_ready_to_arm()
-        self.set_parameter("DISARM_DELAY", 1)
-        self.arm_vehicle()
-        self.wait_disarmed()
-        self.delay_sim_time(15, reason="Allow log persistence to finish")
-        self.download_log_to(1, "logs/dataflash-log-erase.BIN")
-        # read the downloaded log - it must parse without error
-        self.validate_log_file("logs/dataflash-log-erase.BIN")
-        self.assert_log_dsf_no_drops("logs/dataflash-log-erase.BIN")
-        self.assert_current_log_filesizes({
-            1: (1000*1024, 1100*1024),
-        })
+            self.arm_vehicle()
+            self.delay_sim_time(10, reason="a flight's worth of logging")
+            self.disarm_vehicle()
+            # make sure we have finished logging
+            self.delay_sim_time(15, reason="logging to finish")
+            # the first of the four logs is gone, the second now the oldest
+            m = self.first_log_entry()
+            if m.num_logs != 3:
+                raise NotAchievedException("Expected 3 logs got %u" % m.num_logs)
+            if self.dataflash_first_page_log() != 4:
+                raise NotAchievedException("The last log did not overwrite the first")
 
-        self.start_subtest("Test rotation results in a valid file")
-        self.set_parameter("LOG_FILE_DSRMROT", 1)
+            self.download_log_to(m.id, "logs/dataflash-log-erase2.BIN")
+            self.validate_log_file("logs/dataflash-log-erase2.BIN", 1)
+            with open("logs/dataflash-log-erase-before.BIN", "rb") as f:
+                before = f.read()
+            with open("logs/dataflash-log-erase2.BIN", "rb") as f:
+                after = f.read()
+            if before != after:
+                raise NotAchievedException("Wrapping changed a log it did not overwrite")
 
-        self.progress("Appending to create larger log")
-        self.arm_vehicle()
-        self.wait_disarmed()
-        self.delay_sim_time(15, reason="Allow log persistence to finish")
-        # 1943 KiB in lock-step, where the time the commands take on the
-        # host adds no sim time to a flight
-        self.assert_current_log_filesizes({
-            1: (1940*1024, 1980*1024),
-        })
-        self.progress("Creating a second log")
-        self.arm_vehicle()
-        self.wait_disarmed()
-        self.delay_sim_time(15, reason="Allow log persistence to finish")
-        self.assert_current_log_filesizes({
-            1: (1940*1024, 1980*1024),
-            2: (1000*1024, 1100*1024),
-        })
+            self.download_log_to(m.last_log_num, "logs/dataflash-log-erase3.BIN")
+            self.validate_log_file("logs/dataflash-log-erase3.BIN", 1)
 
-        self.progress("Creating a very large log which wipes the other ones out")
-        self.context_collect('STATUSTEXT')
-        self.set_parameter("LOG_BITMASK", 131071)
-        self.set_parameter("DISARM_DELAY", 0)  # disabled
-        self.arm_vehicle()
-        self.wait_statustext('Chip full, logging stopped', check_context=True, timeout=60)
-        self.disarm_vehicle()
+            # clean up
+            self.erase_logs()
 
-        # make sure we have finished logging
-        self.delay_sim_time(15, reason="logging to finish")
+        except Exception as e:  # noqa: BLE001
+            self.print_exception_caught(e)
+            ex = e
 
-        self.assert_current_log_filesizes({
-            1: (3809996, 4109996),
-        })
+        self.context_pop()
+        self.reboot_sitl()
 
-        m = self.first_log_entry()
-        if m.num_logs != 1:
-            raise NotAchievedException("Expected 1 log got %u" % m.num_logs)
-
-        self.download_log_to(1, "logs/dataflash-log-erase2.BIN")
-        self.validate_log_file("logs/dataflash-log-erase2.BIN", header_errors=1)
-
-        # clean up
-        self.erase_logs()
+        if ex is not None:
+            raise ex
 
     @contextlib.contextmanager
     def as_gcs(self, system=255, component=230):
