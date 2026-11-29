@@ -609,8 +609,13 @@ class Board:
 
         if cfg.env.DEST_OS == 'darwin':
             if self.cc_version_gte(cfg, 15, 0):
+                # newer Xcode linkers ignore -ld_classic, and their
+                # chained fixups reject the unaligned pointers in
+                # PACKED structures (AP_FWVersion); -no_fixup_chains
+                # keeps the older fixup format, which accepts them
                 env.LINKFLAGS += [
                     '-Wl,-dead_strip,-ld_classic',
+                    '-Wl,-no_fixup_chains',
                 ]
             else:
                 env.LINKFLAGS += [
