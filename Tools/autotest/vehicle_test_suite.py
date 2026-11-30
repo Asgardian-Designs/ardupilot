@@ -8,6 +8,7 @@ AP_FLAKE8_CLEAN
 from __future__ import annotations
 
 import abc
+import contextlib
 import copy
 import enum
 import errno
@@ -30,7 +31,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -6714,6 +6714,18 @@ class TestSuite(abc.ABC):
 
         return num_wp
 
+    def save_mission_to_file(self, filename):
+        """Save the vehicle's mission, downloaded over self.mav, to a file"""
+        items = self.download_using_mission_protocol(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+        with open(filename, "w") as f:
+            f.write("QGC WPL 110\n")
+            for m in items:
+                f.write("%u\t%u\t%u\t%u\t%f\t%f\t%f\t%f\t%.8f\t%.8f\t%f\t%u\n" % (
+                    m.seq, m.current, m.frame, m.command, m.param1, m.param2, m.param3, m.param4,
+                    m.x * 1.0e-7, m.y * 1.0e-7, m.z, m.autocontinue))
+        self.progress("num_wp: %d" % len(items))
+        return len(items)
+
     def save_mission_to_file_using_mavproxy(self, mavproxy, filename):
         """Save a mission to a file"""
         mavproxy.send('wp list\n')
@@ -13345,20 +13357,72 @@ Also, ignores heartbeats not from our target system'''
         if ex is not None:
             raise ex
 
+    def erase_logs(self, timeout=60):
+        '''erase all logs over self.mav; returns once that is done'''
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.mav.mav.log_erase_send(self.sysid_thismav(), 1)
+        self.wait_statustext("Chip erase complete", timeout=timeout, check_context=True)
+        self.context_pop()
+
+    def first_log_entry(self, timeout=120):
+        '''the first LOG_ENTRY of the log list, asked for over self.mav'''
+        self.mav.mav.log_request_list_send(self.sysid_thismav(), 1, 0, 0xffff)
+        m = self.assert_receive_message('LOG_ENTRY', timeout=timeout)
+        first = m
+        while m.id != m.last_log_num:
+            m = self.assert_receive_message('LOG_ENTRY', timeout=timeout)
+        return first
+
+    def download_log_to(self, log_id, path, timeout=120):
+        '''write log log_id, streamed over self.mav, to path'''
+        self.mav.mav.log_request_list_send(self.sysid_thismav(), 1, 0, 0xffff)
+        entries = {}
+        while True:
+            m = self.assert_receive_message('LOG_ENTRY', timeout=timeout)
+            entries[m.id] = m
+            if m.id == m.last_log_num:
+                break
+        size = entries[log_id].size
+        self.progress("Downloading log %u (%u bytes)" % (log_id, size))
+        self.mav.mav.log_request_data_send(self.sysid_thismav(), 1, log_id, 0, 0xffffffff)
+        content = bytearray()
+        tstart = self.get_sim_time_cached()
+        while len(content) < size:
+            remaining = timeout - (self.get_sim_time_cached() - tstart)
+            if remaining <= 0:
+                raise NotAchievedException("Log download timed out at %u of %u" % (len(content), size))
+            m = self.assert_receive_message('LOG_DATA', timeout=remaining)
+            if m.id != log_id or m.ofs != len(content):
+                raise NotAchievedException("Unexpected log data, id %u ofs %u at %u" % (m.id, m.ofs, len(content)))
+            content += bytes(m.data[:m.count])
+            if m.count < 90:
+                break
+        if len(content) < size:
+            raise NotAchievedException("Log %u ended at %u of %u bytes" % (log_id, len(content), size))
+        self.mav.mav.log_request_end_send(self.sysid_thismav(), 1)
+        with open(path, "wb") as f:
+            f.write(content)
+
+    def reboot_with_blank_dataflash(self):
+        '''reboot with nothing on the simulated chip: what an earlier run left there would change the logs'''
+        try:
+            os.unlink("blackbox.bin")
+        except FileNotFoundError:
+            pass
+        self.reboot_sitl()
+
     def DataFlash(self):
         """Test DataFlash SITL backend"""
         self.context_push()
         ex = None
-        mavproxy = self.start_mavproxy()
         try:
             self.set_parameter("LOG_BACKEND_TYPE", 4)
             self.set_parameter("LOG_FILE_DSRMROT", 1)
             self.set_parameter("LOG_BLK_RATEMAX", 1)
-            self.reboot_sitl()
+            self.reboot_with_blank_dataflash()
             # First log created here, but we are in chip erase so ignored
-            mavproxy.send("module load log\n")
-            mavproxy.send("log erase\n")
-            mavproxy.expect("Chip erase complete")
+            self.erase_logs()
 
             self.wait_ready_to_arm()
             if self.is_copter() or self.is_plane():
@@ -13373,12 +13437,10 @@ Also, ignores heartbeats not from our target system'''
             self.disarm_vehicle()
             # Second log created here
             self.delay_sim_time(2, reason="log to be created")
-            mavproxy.send("log list\n")
-            mavproxy.expect("Log ([0-9]+)  numLogs ([0-9]+) lastLog ([0-9]+) size ([0-9]+)", timeout=120)
-            log_num = int(mavproxy.match.group(1))
-            numlogs = int(mavproxy.match.group(2))
-            # lastlog = int(mavproxy.match.group(3))
-            size = int(mavproxy.match.group(4))
+            m = self.first_log_entry()
+            log_num = m.id
+            numlogs = m.num_logs
+            size = m.size
             expected_numlogs = 2
             expected_log_num = 1
             if numlogs != expected_numlogs:
@@ -13392,24 +13454,20 @@ Also, ignores heartbeats not from our target system'''
             # This starts a new log with a time of 0, wait for arm so that we can insert the correct time
             self.wait_ready_to_arm()
             # Third log created here
-            mavproxy.send("log list\n")
-            mavproxy.expect("Log 1  numLogs 3 lastLog 3 size")
+            m = self.first_log_entry()
+            if (m.id, m.num_logs, m.last_log_num) != (1, 3, 3):
+                raise NotAchievedException("Unexpected log information %d %d %d" % (m.id, m.num_logs, m.last_log_num))
 
             # Download second and third logs
-            mavproxy.send("log download 2 logs/dataflash-log-002.BIN\n")
-            mavproxy.expect("Finished downloading", timeout=120)
-            mavproxy.send("log download 3 logs/dataflash-log-003.BIN\n")
-            mavproxy.expect("Finished downloading", timeout=120)
+            self.download_log_to(2, "logs/dataflash-log-002.BIN")
+            self.download_log_to(3, "logs/dataflash-log-003.BIN")
 
             # Erase the logs
-            mavproxy.send("log erase\n")
-            mavproxy.expect("Chip erase complete")
+            self.erase_logs()
 
         except Exception as e:  # noqa: BLE001
             self.print_exception_caught(e)
             ex = e
-        mavproxy.send("module unload log\n")
-        self.stop_mavproxy(mavproxy)
         self.context_pop()
         self.reboot_sitl()
         if ex is not None:
@@ -13473,13 +13531,8 @@ Also, ignores heartbeats not from our target system'''
             "LOG_BITMASK": 14,
             "SIM_SPEEDUP": 1,  # there's a wallclock-time thread involved!
         })
-        self.reboot_sitl()
-
-        mavproxy = self.start_mavproxy()
-
-        mavproxy.send("module load log\n")
-        mavproxy.send("log erase\n")
-        mavproxy.expect("Chip erase complete")
+        self.reboot_with_blank_dataflash()
+        self.erase_logs()
 
         self.set_autodisarm_delay(0)
 
@@ -13489,8 +13542,7 @@ Also, ignores heartbeats not from our target system'''
         self.arm_vehicle()
         self.wait_disarmed()
         self.delay_sim_time(15, reason="Allow log persistence to finish")
-        mavproxy.send("log download 1 logs/dataflash-log-erase.BIN\n")
-        mavproxy.expect("Finished downloading", timeout=120)
+        self.download_log_to(1, "logs/dataflash-log-erase.BIN")
         # read the downloaded log - it must parse without error
         self.validate_log_file("logs/dataflash-log-erase.BIN")
         self.assert_log_dsf_no_drops("logs/dataflash-log-erase.BIN")
@@ -13505,15 +13557,17 @@ Also, ignores heartbeats not from our target system'''
         self.arm_vehicle()
         self.wait_disarmed()
         self.delay_sim_time(15, reason="Allow log persistence to finish")
+        # 1943 KiB in lock-step, where the time the commands take on the
+        # host adds no sim time to a flight
         self.assert_current_log_filesizes({
-            1: (1950*1024, 1980*1024),
+            1: (1940*1024, 1980*1024),
         })
         self.progress("Creating a second log")
         self.arm_vehicle()
         self.wait_disarmed()
         self.delay_sim_time(15, reason="Allow log persistence to finish")
         self.assert_current_log_filesizes({
-            1: (1950*1024, 1980*1024),
+            1: (1940*1024, 1980*1024),
             2: (1000*1024, 1100*1024),
         })
 
@@ -13532,29 +13586,48 @@ Also, ignores heartbeats not from our target system'''
             1: (3809996, 4109996),
         })
 
-        mavproxy.send("log list\n")
-        try:
-            mavproxy.expect("Log ([0-9]+)  numLogs ([0-9]+) lastLog ([0-9]+) size ([0-9]+)", timeout=120)
-        except pexpect.TIMEOUT as e:
-            if self.sitl_is_running():
-                self.progress("SITL is running")
-            else:
-                self.progress("SITL is NOT running")
-            raise NotAchievedException("Received %s" % str(e))
-        if int(mavproxy.match.group(2)) != 1:
-            raise NotAchievedException("Expected 1 log got %s" % (mavproxy.match.group(2)))
+        m = self.first_log_entry()
+        if m.num_logs != 1:
+            raise NotAchievedException("Expected 1 log got %u" % m.num_logs)
 
-        mavproxy.send("log download 1 logs/dataflash-log-erase2.BIN\n")
-        mavproxy.expect("Finished downloading", timeout=120)
+        self.download_log_to(1, "logs/dataflash-log-erase2.BIN")
         self.validate_log_file("logs/dataflash-log-erase2.BIN", header_errors=1)
 
         # clean up
-        mavproxy.send("log erase\n")
-        mavproxy.expect("Chip erase complete")
+        self.erase_logs()
 
-        # clean up
-        mavproxy.send("log erase\n")
-        mavproxy.expect("Chip erase complete")
+    @contextlib.contextmanager
+    def as_gcs(self, system=255, component=230):
+        '''what is sent over self.mav in here comes from another ground station'''
+        mav = self.mav.mav
+        old = (mav.srcSystem, mav.srcComponent)
+        (mav.srcSystem, mav.srcComponent) = (system, component)
+        try:
+            yield
+        finally:
+            (mav.srcSystem, mav.srcComponent) = old
+
+    def send_arm_disarm_as_gcs(self, arm):
+        '''the command, as MAVProxy's "arm throttle" and "disarm" send it'''
+        self.progress("Sending %s as another ground station" % ("arm" if arm else "disarm"))
+        with self.as_gcs():
+            self.mav.mav.command_long_send(
+                self.sysid_thismav(),
+                1,
+                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+                0,
+                1 if arm else 0, 0, 0, 0, 0, 0, 0)
+
+    def get_parameter_as_gcs(self, name, timeout=20):
+        self.drain_mav(quiet=True)
+        tstart = self.get_sim_time()
+        with self.as_gcs():
+            self.send_get_parameter_direct(name)
+        while self.get_sim_time_cached() - tstart < timeout:
+            m = self.mav.recv_match(type='PARAM_VALUE', blocking=True, timeout=0.1)
+            if m is not None and m.param_id == name:
+                return m.param_value
+        raise NotAchievedException("No PARAM_VALUE of %s" % name)
 
     def ArmFeatures(self):
         '''Arm features'''
@@ -13593,13 +13666,11 @@ Also, ignores heartbeats not from our target system'''
             p1=0,  # DISARM
         )
 
-        self.progress("arm with mavproxy")
-        mavproxy = self.start_mavproxy()
-        if not self.mavproxy_arm_vehicle(mavproxy):
-            raise NotAchievedException("Failed to ARM")
-        self.progress("disarm with mavproxy")
-        self.mavproxy_disarm_vehicle(mavproxy)
-        self.stop_mavproxy(mavproxy)
+        self.start_subtest("Arm and disarm from another ground station")
+        self.send_arm_disarm_as_gcs(True)
+        self.wait_armed()
+        self.send_arm_disarm_as_gcs(False)
+        self.wait_disarmed()
 
         if not self.is_sub():
             self.start_subtest("Test arm with rc input")
@@ -15919,11 +15990,9 @@ switch value'''
         if self.get_parameter("MIS_OPTIONS") != 1:
             raise NotAchievedException("Failed to set MIS_OPTIONS")
 
-        mavproxy = self.start_mavproxy()
-        from_mavproxy = self.get_parameter_mavproxy(mavproxy, "MIS_OPTIONS")
-        if from_mavproxy != 1:
-            raise NotAchievedException("MAVProxy failed to get parameter")
-        self.stop_mavproxy(mavproxy)
+        # asked for by another ground station, the value comes to it too
+        if self.get_parameter_as_gcs("MIS_OPTIONS") != 1:
+            raise NotAchievedException("Another ground station failed to get parameter")
 
     def test_subgroupvarptr_annotated(self):
         '''Check that every AP_SUBGROUPVARPTR entry in the source tree has
@@ -18758,45 +18827,91 @@ return update, 1000
         if abs(new_gpi_alt2 - m.alt) > 100:
             raise NotAchievedException("Failover not detected")
 
+    def mavftp_request(self, opcode, seq, session=0, offset=0, size=0, data=b'', timeout=20):
+        '''send one MAVFTP request on self.mav; returns the reply's
+        (opcode, session, size, data)'''
+        payload = struct.pack("<HBBBBBxI", seq, session, opcode, size, 0, 0, offset) + data
+        self.mav.mav.file_transfer_protocol_send(
+            0,
+            self.sysid_thismav(),
+            1,
+            payload.ljust(251, b'\0'))
+        tstart = self.get_sim_time_cached()
+        while True:
+            remaining = timeout - (self.get_sim_time_cached() - tstart)
+            if remaining <= 0:
+                raise NotAchievedException("No reply to MAVFTP request %u" % opcode)
+            m = self.assert_receive_message('FILE_TRANSFER_PROTOCOL', timeout=remaining)
+            reply = bytes(m.payload)
+            rseq, rsession, ropcode, rsize, req_opcode = struct.unpack("<HBBBB", reply[:6])
+            if rseq == (seq + 1) & 0xFFFF and req_opcode == opcode:
+                return ropcode, rsession, rsize, reply[12:12+rsize]
+
     def fetch_file_via_ftp(self, path, timeout=20):
-        '''returns the content of the FTP'able file at path'''
-        self.progress("Retrieving (%s) using MAVProxy" % path)
-        mavproxy = self.start_mavproxy()
-        mavproxy.expect("Saved .* parameters to")
-        ex = None
-        tmpfile = tempfile.NamedTemporaryFile(mode='r', delete=False)
-        try:
-            mavproxy.send("module load ftp\n")
-            mavproxy.expect(["Loaded module ftp", "module ftp already loaded"])
-            mavproxy.send("ftp set debug 1\n")  # so we get the "Terminated session" message
-            # Completion is detected by MAVProxy's own success message
-            # ("Wrote N bytes to ...", printed only when the whole file
-            # has been written).  "No transfer in progress" cannot tell
-            # a completed transfer from one not yet started or aborted.
-            # Timeouts here are wall-clock: everything is paced by
-            # MAVProxy and pexpect, not the simulation.
-            for attempt in range(3):
-                mavproxy.send("ftp get %s %s\n" % (path, tmpfile.name))
-                mavproxy.expect("Getting")
-                try:
-                    mavproxy.expect(r"Wrote \d+ bytes to ", timeout=timeout)
-                    break
-                except pexpect.TIMEOUT:
-                    self.progress("Transfer did not complete (attempt=%u)" % attempt)
-                    mavproxy.send("ftp cancel\n")
-                    mavproxy.expect("Terminated session")
-            else:
+        '''returns the content of the FTP'able file at path, read over
+        self.mav: a separate program would do so outside the lock-step tick'''
+        TERMINATE_SESSION, OPEN_FILE_RO, READ_FILE, ACK = 1, 4, 5, 128
+        END_OF_FILE = 6
+        CHUNK = 239
+        self.progress("Retrieving (%s) using MAVFTP" % path)
+        tstart = self.get_sim_time()
+        name = path.encode()
+        opcode, session, _, data = self.mavftp_request(OPEN_FILE_RO, 0, size=len(name), data=name)
+        if opcode != ACK:
+            raise NotAchievedException("Could not open %s: error %s" % (path, list(data)))
+        content = bytearray()
+        seq = 2
+        while True:
+            if self.get_sim_time_cached() - tstart > timeout:
                 raise NotAchievedException("expected complete transfer")
-        except Exception as e:  # noqa: BLE001
-            self.print_exception_caught(e)
-            ex = e
+            opcode, _, _, data = self.mavftp_request(
+                READ_FILE, seq, session=session, offset=len(content), size=CHUNK)
+            seq += 2
+            if opcode != ACK:
+                if data[:1] != bytes([END_OF_FILE]):
+                    raise NotAchievedException("Could not read %s: error %s" % (path, list(data)))
+                break
+            content += data
+        self.mavftp_request(TERMINATE_SESSION, seq, session=session)
+        return content.decode()
 
-        self.stop_mavproxy(mavproxy)
+    def store_file_via_ftp(self, path, content):
+        '''write content to the FTP'able file at path, over self.mav'''
+        TERMINATE_SESSION, CREATE_FILE, WRITE_FILE, ACK = 1, 6, 7, 128
+        CHUNK = 239
+        self.progress("Storing (%s) using MAVFTP" % path)
+        name = path.encode()
+        opcode, session, _, data = self.mavftp_request(CREATE_FILE, 0, size=len(name), data=name)
+        if opcode != ACK:
+            raise NotAchievedException("Could not create %s: error %s" % (path, list(data)))
+        seq = 2
+        for ofs in range(0, len(content), CHUNK):
+            chunk = content[ofs:ofs+CHUNK]
+            opcode, _, _, data = self.mavftp_request(
+                WRITE_FILE, seq, session=session, offset=ofs, size=len(chunk), data=chunk)
+            seq += 2
+            if opcode != ACK:
+                raise NotAchievedException("Could not write %s: error %s" % (path, list(data)))
+        opcode, _, _, data = self.mavftp_request(TERMINATE_SESSION, seq, session=session)
+        if opcode != ACK:
+            raise NotAchievedException("Could not finish %s: error %s" % (path, list(data)))
 
-        if ex is not None:
-            raise ex
-
-        return tmpfile.read()
+    def store_parameters_via_ftp(self, parameters):
+        '''set parameters, {name: value}, by writing them packed to
+        @PARAM/param.pck, as a ground station does'''
+        body = b''
+        last = ""
+        for name, value in sorted(parameters.items()):
+            common = 0
+            while common < min(len(last), len(name)) and last[common] == name[common]:
+                common += 1
+            # 4: the value is a float
+            body += struct.pack("<BB", 4, common | ((len(name) - common - 1) << 4))
+            body += name[common:].encode() + struct.pack("<f", value)
+            last = name
+        # magic, how many, and the length of it all
+        header = struct.pack("<HHH", 0x671b, len(parameters), 6 + len(body))
+        self.store_file_via_ftp("@PARAM/param.pck", header + body)
 
     def MAVFTP(self):
         '''ensure MAVProxy can do MAVFTP to ardupilot'''

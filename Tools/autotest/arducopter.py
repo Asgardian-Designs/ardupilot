@@ -690,11 +690,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.change_mode('LOITER')
 
         # save the stored mission to file
-        mavproxy = self.start_mavproxy()
-        num_wp = self.save_mission_to_file_using_mavproxy(
-            mavproxy,
-            os.path.join(testdir, "ch7_mission.txt"))
-        self.stop_mavproxy(mavproxy)
+        num_wp = self.save_mission_to_file(os.path.join(testdir, "ch7_mission.txt"))
         if not num_wp:
             raise NotAchievedException("save_mission_to_file failed")
 
@@ -26515,22 +26511,12 @@ RTL_ALT_FINAL_M 129
         self.start_subtest('Ensure something is writable....')
         self.set_parameter('RTL_ALT_FINAL_M', 101)
 
-        new_values_filepath = tempfile.NamedTemporaryFile(mode='w', delete=False)
-        new_values_filepath.write("""
-DISARM_DELAY 99
-RTL_ALT_M 111
-""")
-        new_values_filepath.close()
-
         self.start_subtest("Ensure parameters can't be set via FTP either")
-        mavproxy = self.start_mavproxy()
-        # can't do two FTP things at once, so wait until parameters are received
-        mavproxy.expect("Received .* parameters")
-        self.mavproxy_load_module(mavproxy, 'ftp')
-        mavproxy.send(f"param ftpload {new_values_filepath.name}\n")
-        mavproxy.expect("Loaded")
+        self.store_parameters_via_ftp({
+            "DISARM_DELAY": 99,
+            "RTL_ALT_M": 111,
+        })
         self.delay_sim_time(1, reason="parameter write to be processed")
-        self.stop_mavproxy(mavproxy)
 
         self.assert_parameter_value("DISARM_DELAY", 77)
         self.assert_parameter_value("RTL_ALT_M", 111)
@@ -29065,13 +29051,6 @@ return update()
         # MAVProxy and peripheral programs run as separate processes,
         # outside the lock-step tick
         return {
-            "ArmFeatures": "arms and disarms through MAVProxy",
-            "DataFlash": "lists, erases and downloads logs through MAVProxy",
-            "DataFlashErase": "lists, erases and downloads logs through MAVProxy",
-            "Parameters": "reads MIS_OPTIONS through MAVProxy",
-            "PerfInfo": "fetches @SYS/tasks.txt over MAVFTP through MAVProxy",
-            "ReadOnlyDefaults": "loads parameters through MAVProxy",
-            "RecordThenPlayMission": "saves the mission through MAVProxy",
             "CANGPSCopterMission": "its CAN peripheral programs run outside the tick",
             "PeriphMultiUARTTunnel": "its AP_Periph runs outside the tick",
         }
