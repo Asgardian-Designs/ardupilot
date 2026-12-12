@@ -29103,7 +29103,6 @@ return update()
 
     def disabled_tests(self):
         return {
-            "SMART_RTL_EnterLeave": "Causes a panic",
             "ScriptingOSD": "Requires SFML which is not available in CI",
         }
 
