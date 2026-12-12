@@ -29114,6 +29114,7 @@ return update()
             "CANGPSCopterMission": "its CAN peripheral programs run outside the tick",
             "MAVLinkCameraRelay": "its other links are read outside the tick",
             "MAVLinkUnicast": "its other links are read outside the tick",
+            "MountSolo": "its simulated gimbal talks to a serial port over a socket, outside the tick",
             "PeriphMultiUARTTunnel": "its AP_Periph runs outside the tick",
         }
 
