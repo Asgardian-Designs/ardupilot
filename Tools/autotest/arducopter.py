@@ -7277,10 +7277,13 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             "COMPASS_USE3": 0,
             "COMPASS_ORIENT": peripheral_orientation,
         })
-        # customisations=[] so that SITL is restarted: CAN_P1_DRIVER only
+        # a customisation so that SITL is restarted: CAN_P1_DRIVER only
         # takes effect on a reboot, and the periph must not be spawned
         # until the vehicle is up and publishing the multicast sim state.
-        self.restart_SITL_frame('copter-periph-compass', customisations=[])
+        # --sim-periph-lockstep holds the vehicle to the periph: at
+        # speedup the periph's compass otherwise falls too far behind to
+        # be healthy
+        self.restart_SITL_frame('copter-periph-compass', customisations=['--sim-periph-lockstep'])
 
         self.wait_ready_to_arm()
         error = self.yaw_error_deg()
