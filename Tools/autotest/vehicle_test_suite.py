@@ -4086,6 +4086,10 @@ class TestSuite(abc.ABC):
                                    logfile=sys.stdout, encoding='ascii',
                                    timeout=30)
             util.pexpect_autoclose(periph)
+            # its console is read with SITL's: a periph whose console is
+            # not read blocks writing to it once the pty is full, stops
+            # acknowledging the sim state and is evicted from lockstep
+            self.expect_list_add(periph)
             self.context_register_periph_child(periph)
 
         return periph_port
@@ -8285,6 +8289,8 @@ class TestSuite(abc.ABC):
         # binary - the running periph may otherwise reconnect to the
         # restarted SITL via its still-open TCP socket
         for child in reversed(dead.periph_children):
+            if child in self.expect_list:
+                self.expect_list_remove(child)
             try:
                 child.terminate(force=True)
             except pexpect.ExceptionPexpect:
