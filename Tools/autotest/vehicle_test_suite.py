@@ -8310,6 +8310,7 @@ class TestSuite(abc.ABC):
             os.chmod(path, mode)
             if is_running_binary and process_interaction_allowed:
                 self.start_SITL(wipe=False)
+                self.lockstep_reconnect_after_restart()
                 self.set_streamrate(self.sitl_streamrate())
 
         if getattr(self, "old_binary", None) is not None:
