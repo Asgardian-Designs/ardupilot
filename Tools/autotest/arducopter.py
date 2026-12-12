@@ -29114,6 +29114,7 @@ return update()
         # outside the lock-step tick
         return {
             "CANGPSCopterMission": "its CAN peripheral programs run outside the tick",
+            "DroneCANCompass": "its CAN peripheral program runs outside the tick",
             "MAVLinkCameraRelay": "its other links are read outside the tick",
             "MAVLinkUnicast": "its other links are read outside the tick",
             "MountSolo": "its simulated gimbal talks to a serial port over a socket, outside the tick",
