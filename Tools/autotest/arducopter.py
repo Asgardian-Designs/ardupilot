@@ -12591,19 +12591,19 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         for length in (4092, 0xfffb, 0xfffc, 0xfffd, 0xffff):
             with socket.create_connection((host, int(port)), timeout=5) as sock:
                 sock.sendall(b'$\x01' + length.to_bytes(2, 'big'))
-                if sock.recv(1) != b'':
+                if self.socket_recv(sock, 1) != b'':
                     raise NotAchievedException("Oversized RTSP frame was not rejected")
         with socket.create_connection((host, int(port)), timeout=5) as sock:
             # A valid interleaved frame split across reads, followed by an
             # empty frame and two pipelined RTSP requests.
             sock.sendall(b'$\x01\x00')
-            time.sleep(0.05)
+            self.sim_poll_interval()
             sock.sendall(b'\x02ab$\x01\x00\x00')
             request = "OPTIONS %s RTSP/1.0\r\nCSeq: %%u\r\n\r\n" % uri
             sock.sendall(((request % 1) + (request % 2)).encode())
             response = b''
             while response.count(b'\r\n\r\n') < 2:
-                data = sock.recv(4096)
+                data = self.socket_recv(sock, 4096)
                 if not data:
                     raise NotAchievedException("RTSP connection closed on valid frames")
                 response += data
@@ -12620,7 +12620,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         cseq = 0
 
         def receive():
-            data = sock.recv(4096)
+            data = self.socket_recv(sock, 4096)
             if not data:
                 raise NotAchievedException(
                     "MT11 %s RTSP connection closed" % stream_name)
@@ -12684,8 +12684,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     "MT11 %s SETUP response has no session" % stream_name)
             request('PLAY', uri, ['Session: %s' % session])
 
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
+            tstart = self.get_sim_time_cached()
+            while self.get_sim_time_cached() - tstart < 5:
                 marker = receive_buffer.find(b'$')
                 if marker > 0:
                     receive_buffer = receive_buffer[marker:]
@@ -13026,24 +13026,25 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         log_handler = logging.StreamHandler()
         logging.getLogger().addHandler(log_handler)
         try:
-            client = MAVFTP(self.mav, target_system, target_component)
-            result = client.cmd_list(['/'])
-            if result.error_code != FtpError.Success or len(client.list_result) != 1:
-                raise NotAchievedException("MT11 FTP directory listing failed: %s" % result.error_code)
-            entry = client.list_result[0]
-            if entry.name != 'camera.xml' or entry.is_dir or entry.size_b <= 239:
-                raise NotAchievedException("Unexpected MT11 directory entry: %s" % entry)
+            with self.mavftp_link() as ftp_link:
+                client = MAVFTP(ftp_link, target_system, target_component)
+                result = client.cmd_list(['/'])
+                if result.error_code != FtpError.Success or len(client.list_result) != 1:
+                    raise NotAchievedException("MT11 FTP directory listing failed: %s" % result.error_code)
+                entry = client.list_result[0]
+                if entry.name != 'camera.xml' or entry.is_dir or entry.size_b <= 239:
+                    raise NotAchievedException("Unexpected MT11 directory entry: %s" % entry)
 
-            with tempfile.TemporaryDirectory(prefix='mt11-ftp-') as directory:
-                filename = os.path.join(directory, 'camera.xml')
-                client.temp_filename = os.path.join(directory, 'partial.xml')
-                client.ftp_settings.burst_read_size = 239
-                client.cmd_get([path, filename])
-                result = client.process_ftp_reply('OpenFileRO')
-                if result.error_code != FtpError.Success or not os.path.isfile(filename):
-                    raise NotAchievedException("MT11 FTP download failed: %s" % result.error_code)
-                with open(filename, 'rb') as downloaded:
-                    data = downloaded.read()
+                with tempfile.TemporaryDirectory(prefix='mt11-ftp-') as directory:
+                    filename = os.path.join(directory, 'camera.xml')
+                    client.temp_filename = os.path.join(directory, 'partial.xml')
+                    client.ftp_settings.burst_read_size = 239
+                    client.cmd_get([path, filename])
+                    result = client.process_ftp_reply('OpenFileRO')
+                    if result.error_code != FtpError.Success or not os.path.isfile(filename):
+                        raise NotAchievedException("MT11 FTP download failed: %s" % result.error_code)
+                    with open(filename, 'rb') as downloaded:
+                        data = downloaded.read()
         finally:
             logging.getLogger().removeHandler(log_handler)
             log_handler.setStream(None)
@@ -26591,7 +26592,7 @@ RTL_ALT_FINAL_M 129
                 source.sendall(data)
                 received = b''
                 while len(received) < len(data):
-                    chunk = destination.recv(len(data) - len(received))
+                    chunk = self.socket_recv(destination, len(data) - len(received))
                     if not chunk:
                         raise NotAchievedException("Passthrough socket closed")
                     received += chunk
@@ -26601,10 +26602,9 @@ RTL_ALT_FINAL_M 129
             self.wait_statustext("Passthru disabled", check_context=True, timeout=10, wallclock_timeout=True)
             self.delay_sim_time(1, reason="wait for passthrough forwarding to stop")
             for source, destination in ((serial1, serial2), (serial2, serial1)):
-                destination.settimeout(0.5)
                 source.sendall(b"after disable")
                 try:
-                    received = destination.recv(1)
+                    received = self.socket_recv(destination, 1, timeout=0.5)
                 except socket.timeout:
                     continue
                 if received:

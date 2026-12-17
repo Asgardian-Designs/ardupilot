@@ -5290,6 +5290,35 @@ class TestSuite(abc.ABC):
             return
         lockstep.advance(self.LOCKSTEP_POLL_STEP_US)
 
+    def sim_poll_interval(self):
+        '''In a loop that polls a device over a socket of its own (MSP,
+        RTSP, a serial port) and reads no MAVLink: wait for the vehicle's
+        next SYSTEM_TIME, so that sim time passes between polls. Under
+        lockstep nothing else moves it while such a loop runs: SITL runs
+        only while it is ticked, and a socket of the test's own ticks
+        nothing.'''
+        self.get_sim_time(drain_mav=False)
+
+    def socket_recv(self, sock, bufsize, timeout=5):
+        '''sock.recv(bufsize) on a socket of the test's own, waiting at
+        most timeout seconds of sim time for data, while sim time passes
+        as it does in a recv_match. Raises socket.timeout, as the socket
+        would.'''
+        previous = sock.gettimeout()
+        sock.setblocking(False)
+        tstart = self.get_sim_time_cached()
+        try:
+            while True:
+                try:
+                    return sock.recv(bufsize)
+                except BlockingIOError:
+                    pass
+                if self.get_sim_time_cached() - tstart > timeout:
+                    raise socket.timeout("timed out")
+                self.sim_poll_interval()
+        finally:
+            sock.settimeout(previous)
+
     def sim_utc_usec(self):
         '''UTC now, in microseconds, as the vehicle's own clock has it.
         Under SIM_DETERMINISTIC SITL's clock is SIM_START_TIME plus sim
@@ -17782,6 +17811,7 @@ switch value'''
                 if self.get_sim_time_cached() - tstart > timeout:
                     raise NotAchievedException("MSP_VTX_CONFIG never matched %s (last %s)" % (want, last.get('cfg')))
                 msp.send_command(MSP_VTX_CONFIG)
+                self.sim_poll_interval()
                 msp.update()
                 cfg = last.get('cfg')
                 if cfg is not None and all(cfg[k] == v for k, v in want.items()):
@@ -19004,6 +19034,53 @@ return update, 1000
             1,  # target_component
             payload,
         )
+
+    @contextlib.contextmanager
+    def mavftp_link(self):
+        '''The link to hand pymavlink's MAVFTP: self.mav, and under
+        lockstep a view of it on the sim's clock. MAVFTP polls for its
+        replies without blocking, and waits, retries and gives up by
+        time.time(): under lockstep SITL runs only while it is ticked, so
+        those polls would tick nothing, and it would give up by the host's
+        clock. Here its waits tick the sim and its clock is the sim's, so
+        it sends, retries and gives up at the same sim times in every run.'''
+        lockstep = getattr(self, 'lockstep', None)
+        if lockstep is None or not lockstep.enabled or not lockstep.engaged:
+            yield self.mav
+            return
+        from pymavlink import mavftp
+
+        class SimClock(object):
+            @staticmethod
+            def time():
+                return lockstep.sim_time_us * 1.0e-6
+
+            monotonic = time
+
+            @staticmethod
+            def sleep(seconds):
+                if seconds > 0:
+                    lockstep.advance(max(1, int(seconds * 1.0e6)))
+
+        class SimTimeLink(object):
+            def __init__(self, mav):
+                self._mav = mav
+
+            def __getattr__(self, name):
+                return getattr(self._mav, name)
+
+            def recv_match(self, *args, **kwargs):
+                # a poll with a timeout waits that long in sim time
+                if kwargs.get('timeout') and not kwargs.get('blocking'):
+                    kwargs['blocking'] = True
+                return self._mav.recv_match(*args, **kwargs)
+
+        saved_time = mavftp.time
+        mavftp.time = SimClock
+        try:
+            yield SimTimeLink(self.mav)
+        finally:
+            mavftp.time = saved_time
 
     def ftp_recv(self, timeout=2):
         '''receive an FTP response, return parsed FTP_OP or None'''
