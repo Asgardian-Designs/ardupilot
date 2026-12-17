@@ -208,10 +208,7 @@ void Siyi::update_input()
     }
 
     if (buflen < totallen) {
-        if (strict_parsing) {
-            AP_HAL::panic("bad datalen");
-        }
-        move_preamble_in_buffer(1);
+        // the rest of the message has not arrived yet
         return;
     }
 
